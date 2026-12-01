@@ -44,6 +44,24 @@ pw_jobset = jobset.PathwaysJobSet(
 )
 ```
 
+### GKE Dynamic Slicing & Twisted Torus Topologies
+On `tpu7x`, 3D twisted torus topologies (`<shape>_twisted`, such as
+`4x4x8_twisted`) automatically configure worker pods for GKE Dynamic Slicing
+with the `cloud.google.com/gke-tpu-slice-topology` pod annotation. Pass
+`dynamic_slicing=True` to use GKE Dynamic Slicing with untwisted `tpu7x`
+topologies:
+
+```python
+pw_jobset = jobset.PathwaysJobSet(
+    name="twisted-tpu7x",
+    namespace="default",
+    pathways_dir="gs://my-bucket/scratch",
+    tpu_type="tpu7x",
+    topology="4x4x8_twisted",
+    num_slices=1,
+)
+```
+
 ### Heterogeneous Multi-Topology Slices
 Combine multiple TPU slice topologies as separate worker `replicatedJobs`
 within a single `JobSet`. Call `add_worker_topology` before worker mutators

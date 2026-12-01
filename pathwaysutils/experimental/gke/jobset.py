@@ -55,6 +55,10 @@ PATHWAYS_RM_PORT = 29001
 PATHWAYS_WORKER_PORT = 29005
 
 GKE_NODEPOOL_KEY = "cloud.google.com/gke-nodepool"
+GKE_TPU_ACCELERATOR_KEY = "cloud.google.com/gke-tpu-accelerator"
+GKE_TPU_TOPOLOGY_KEY = "cloud.google.com/gke-tpu-topology"
+GKE_TPU_SLICE_TOPOLOGY_ANNOTATION = "cloud.google.com/gke-tpu-slice-topology"
+EXCLUSIVE_TOPOLOGY_ANNOTATION = "alpha.jobset.sigs.k8s.io/exclusive-topology"
 CUSTOM_LIBTPU_VOLUME_NAME = "custom-libtpu"
 
 MACHINE_TYPE_TO_TPU_VERSION_MAP = {
@@ -108,9 +112,12 @@ def _worker_job_names(worker_jobs: Sequence[_WorkerJob]) -> list[str]:
 
 
 def _parse_worker_topology(
-    tpu_type: str, topology: str, num_slices: int
-) -> tuple[str, str, int, int]:
-  """Validates worker slice settings and returns TPU and VM sizing."""
+    tpu_type: str,
+    topology: str,
+    num_slices: int,
+    dynamic_slicing: bool | None = None,
+) -> tuple[str, str, str, int, int, bool]:
+  """Validates worker slice settings and returns TPU, topology, and VM sizing."""
   if num_slices <= 0:
     raise ValueError(f"num_slices ({num_slices}) must be positive")
   tpu_version = MACHINE_TYPE_TO_TPU_VERSION_MAP.get(tpu_type.lower())
@@ -118,7 +125,33 @@ def _parse_worker_topology(
     raise ValueError(f"Unsupported TPU type: {tpu_type}")
   gke_accel_type = MACHINE_TYPE_TO_GKE_ACCELERATOR_TYPE_MAP[tpu_type.lower()]
 
-  total_chips = tpu_utils.parse_topology(topology)
+  dims, suffix = tpu_utils.parse_topology_dimensions(topology)
+  if suffix is not None and tpu_version != "tpu7x":
+    raise ValueError(
+        f"Topology suffix {suffix!r} is only supported for tpu7x, got"
+        f" {tpu_type!r}"
+    )
+  is_twisted = suffix == tpu_utils.TWISTED_SUFFIX
+  use_dynamic_slicing = (
+      is_twisted if dynamic_slicing is None else dynamic_slicing
+  )
+  if is_twisted and not use_dynamic_slicing:
+    raise ValueError(
+        f"Twisted topology {topology!r} requires dynamic_slicing=True on GKE"
+    )
+  if use_dynamic_slicing and tpu_version != "tpu7x":
+    raise ValueError(
+        f"dynamic_slicing=True is only supported for tpu7x, got {tpu_type!r}"
+    )
+  dims_str = "x".join(str(d) for d in dims)
+  normalized_topology = f"{dims_str}_{suffix}" if suffix else dims_str
+  # TODO(b/592266103): Remove gke_topology once GKE supports the explicit
+  # `_untwisted` suffix and use normalized_topology directly.
+  gke_topology = (
+      f"{dims_str}_{tpu_utils.TWISTED_SUFFIX}" if is_twisted else dims_str
+  )
+
+  total_chips = tpu_utils.parse_topology(normalized_topology)
   chips_per_vm = 8 if tpu_type.lower().endswith("8t") else 4
   if total_chips < chips_per_vm:
     num_vms = 1
@@ -130,7 +163,14 @@ def _parse_worker_topology(
   else:
     num_vms = total_chips // chips_per_vm
 
-  return f"{tpu_version}:{topology}", gke_accel_type, num_vms, chips_per_vm
+  return (
+      f"{tpu_version}:{normalized_topology}",
+      gke_topology,
+      gke_accel_type,
+      num_vms,
+      chips_per_vm,
+      use_dynamic_slicing,
+  )
 
 
 def _format_image(image: str, default_tag: str) -> str:
@@ -471,6 +511,7 @@ class PathwaysJobSet:
       rm_container_kwargs: Mapping[str, Any] | None = None,
       proxy_container_kwargs: Mapping[str, Any] | None = None,
       worker_container_kwargs: Mapping[str, Any] | None = None,
+      dynamic_slicing: bool | None = None,
   ):
     """Initializes the instance.
 
@@ -479,7 +520,7 @@ class PathwaysJobSet:
       namespace: Namespace of the JobSet.
       pathways_dir: GCS path for Pathways scratch space.
       tpu_type: TPU type (e.g., "v5e").
-      topology: TPU topology (e.g., "2x2").
+      topology: TPU topology (e.g., "2x2" or "4x4x8_twisted").
       num_slices: Number of slices.
       max_restarts: Maximum number of restarts for the JobSet.
       max_slice_restarts: Maximum number of slice restarts (defaults to
@@ -518,6 +559,11 @@ class PathwaysJobSet:
         which runs no proxy.
       worker_container_kwargs: Same as `rm_container_kwargs`, for the
         `pathways-worker` container.
+      dynamic_slicing: Whether to configure worker pods for GKE Dynamic Slicing
+        (`cloud.google.com/gke-tpu-slice-topology` pod annotation without a
+        static `cloud.google.com/gke-tpu-topology` node selector or single
+        nodepool `exclusive-topology` constraint). Only supported for `tpu7x`.
+        Defaults to `True` for `_twisted` topologies and `False` otherwise.
 
     Raises:
       ValueError: An argument is invalid.
@@ -530,6 +576,7 @@ class PathwaysJobSet:
     self._shared_pathways_service = shared_pathways_service
     self._pathways_rm_and_worker_image = pathways_rm_and_worker_image
     self._pathways_proxy_image = pathways_proxy_image
+    self._dynamic_slicing = dynamic_slicing
 
     self._name = name
     self._namespace = namespace
@@ -540,8 +587,15 @@ class PathwaysJobSet:
     self._labels = dict(labels) if labels else {}
     self._annotations = dict(annotations) if annotations else {}
 
-    instance_type, gke_accel_type, num_vms, chips_per_vm = (
-        _parse_worker_topology(tpu_type, topology, num_slices)
+    (
+        instance_type,
+        gke_topology,
+        gke_accel_type,
+        num_vms,
+        chips_per_vm,
+        use_dynamic_slicing,
+    ) = _parse_worker_topology(
+        tpu_type, topology, num_slices, dynamic_slicing=dynamic_slicing
     )
     if elastic_slices < 0:
       raise ValueError(f"elastic_slices ({elastic_slices}) cannot be negative")
@@ -586,12 +640,13 @@ class PathwaysJobSet:
         num_vms=num_vms,
         chips_per_vm=chips_per_vm,
         gke_accel_type=gke_accel_type,
-        topology=topology,
+        topology=gke_topology,
         image_tag=image_tag,
         max_slice_restarts=max_slice_restarts,
         pathways_rm_and_worker_image=pathways_rm_and_worker_image,
         worker_pod_spec_kwargs=worker_kwargs,
         worker_container_kwargs=worker_container_kwargs,
+        dynamic_slicing=use_dynamic_slicing,
     )
     self._worker_jobs = [
         _WorkerJob(
@@ -727,6 +782,7 @@ class PathwaysJobSet:
       worker_pod_spec_kwargs: Mapping[str, Any] | None = None,
       worker_container_kwargs: Mapping[str, Any] | None = None,
       job_name: str = PATHWAYS_WORKER_JOB_NAME,
+      dynamic_slicing: bool = False,
   ) -> client.V1JobTemplateSpec:
     """Builds the worker job template for the JobSet."""
     worker_image = _format_image(pathways_rm_and_worker_image, image_tag)
@@ -820,10 +876,21 @@ class PathwaysJobSet:
     )
     _apply_container_kwargs(worker_container, worker_container_kwargs)
 
-    node_selector = {
-        "cloud.google.com/gke-tpu-accelerator": gke_accel_type,
-        "cloud.google.com/gke-tpu-topology": topology,
-    }
+    if dynamic_slicing:
+      node_selector = {
+          GKE_TPU_ACCELERATOR_KEY: gke_accel_type,
+      }
+      pod_annotations = {
+          GKE_TPU_SLICE_TOPOLOGY_ANNOTATION: topology,
+      }
+    else:
+      node_selector = {
+          GKE_TPU_ACCELERATOR_KEY: gke_accel_type,
+          GKE_TPU_TOPOLOGY_KEY: topology,
+      }
+      pod_annotations = {
+          EXCLUSIVE_TOPOLOGY_ANNOTATION: GKE_NODEPOOL_KEY,
+      }
 
     backoff_limit = num_vms * max_slice_restarts
 
@@ -855,13 +922,7 @@ class PathwaysJobSet:
             completions=num_vms,
             parallelism=num_vms,
             template=client.V1PodTemplateSpec(
-                metadata=client.V1ObjectMeta(
-                    annotations={
-                        "alpha.jobset.sigs.k8s.io/exclusive-topology": (
-                            GKE_NODEPOOL_KEY
-                        )
-                    }
-                ),
+                metadata=client.V1ObjectMeta(annotations=pod_annotations),
                 spec=worker_pod_spec,
             ),
         ),
@@ -877,6 +938,7 @@ class PathwaysJobSet:
       name: str | None = None,
       worker_pod_spec_kwargs: Mapping[str, Any] | None = None,
       worker_container_kwargs: Mapping[str, Any] | None = None,
+      dynamic_slicing: bool | None = None,
   ) -> "PathwaysJobSet":
     """Adds an additional worker TPU slice topology as a replicatedJob.
 
@@ -885,7 +947,7 @@ class PathwaysJobSet:
 
     Args:
       tpu_type: TPU type (e.g., "v5e" or "ct5lp-hightpu-8t").
-      topology: TPU topology (e.g., "2x4").
+      topology: TPU topology (e.g., "2x4" or "4x4x8_twisted").
       num_slices: Number of slices for this topology.
       name: Optional `replicatedJob` name. Defaults to `pathways-worker-<index>`
         when multiple worker topologies are present.
@@ -893,6 +955,10 @@ class PathwaysJobSet:
         the `worker_pod_spec_kwargs` passed to `__init__`.
       worker_container_kwargs: Optional `client.V1Container` overrides applied
         after the `worker_container_kwargs` passed to `__init__`.
+      dynamic_slicing: Optional override for whether this worker job uses GKE
+        Dynamic Slicing (only supported for `tpu7x`); defaults to the
+        `dynamic_slicing` value passed to `__init__` for `tpu7x` workers (or
+        `True` for `_twisted` topologies when unset).
 
     Returns:
       The `PathwaysJobSet` instance for chaining.
@@ -909,8 +975,24 @@ class PathwaysJobSet:
     ):
       raise ValueError(f"Invalid worker job name: {name!r}")
 
-    instance_type, gke_accel_type, num_vms, chips_per_vm = (
-        _parse_worker_topology(tpu_type, topology, num_slices)
+    tpu_version = MACHINE_TYPE_TO_TPU_VERSION_MAP.get(tpu_type.lower())
+    effective_dynamic_slicing = (
+        self._dynamic_slicing
+        if dynamic_slicing is None and tpu_version == "tpu7x"
+        else dynamic_slicing
+    )
+    (
+        instance_type,
+        gke_topology,
+        gke_accel_type,
+        num_vms,
+        chips_per_vm,
+        use_dynamic_slicing,
+    ) = _parse_worker_topology(
+        tpu_type,
+        topology,
+        num_slices,
+        dynamic_slicing=effective_dynamic_slicing,
     )
     job_name = (
         name
@@ -932,13 +1014,14 @@ class PathwaysJobSet:
         num_vms=num_vms,
         chips_per_vm=chips_per_vm,
         gke_accel_type=gke_accel_type,
-        topology=topology,
+        topology=gke_topology,
         image_tag=self._image_tag,
         max_slice_restarts=self._max_slice_restarts,
         pathways_rm_and_worker_image=self._pathways_rm_and_worker_image,
         worker_pod_spec_kwargs=merged_pod_kwargs,
         worker_container_kwargs=self._worker_container_kwargs,
         job_name=job_name,
+        dynamic_slicing=use_dynamic_slicing,
     )
     if worker_container_kwargs:
       _apply_container_kwargs(
@@ -1565,6 +1648,7 @@ class PathwaysJobSet:
     instance._shared_pathways_service = not has_proxy
     instance._pathways_rm_and_worker_image = rm_image
     instance._pathways_proxy_image = proxy_image
+    instance._dynamic_slicing = None
 
     instance._success_policy = config["spec"].get("successPolicy")
     return instance

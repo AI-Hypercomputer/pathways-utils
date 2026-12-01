@@ -2382,6 +2382,276 @@ class PathwaysJobSetTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, "imported JobSet"):
       imported.add_worker_topology(tpu_type="v5e", topology="2x2", num_slices=1)
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="tpu7x_4x4x8_twisted",
+          tpu_type="tpu7x",
+          topology="4x4x8_twisted",
+          expected_instance_type="tpu7x:4x4x8_twisted",
+          expected_accel="tpu7x",
+          expected_vms=32,
+      ),
+      dict(
+          testcase_name="tpu7x_4x8x8_twisted_uppercase",
+          tpu_type="tpu7x-standard-4t",
+          topology=" 4X8X8_TWISTED ",
+          expected_instance_type="tpu7x:4x8x8_twisted",
+          expected_accel="tpu7x",
+          expected_vms=64,
+      ),
+  )
+  def test_twisted_topology_enables_dynamic_slicing(
+      self,
+      tpu_type,
+      topology,
+      expected_instance_type,
+      expected_accel,
+      expected_vms,
+  ):
+    pw_jobset = self._create_jobset(
+        tpu_type=tpu_type, topology=topology, num_slices=2
+    )
+    helper = JobSetManifestHelper(pw_jobset.to_dict())
+
+    rm_args = helper.containers["pathways-head"]["pathways-rm"]["args"]
+    self.assertIn("--instance_count=2", rm_args)
+    self.assertIn(f"--instance_type={expected_instance_type}", rm_args)
+
+    worker_spec = helper.jobs["pathways-worker"]["template"]["spec"]
+    self.assertEqual(worker_spec["completions"], expected_vms)
+    self.assertEqual(worker_spec["parallelism"], expected_vms)
+
+    expected_topology = topology.strip().lower()
+    self.assertEqual(
+        helper.pod_specs["pathways-worker"]["nodeSelector"],
+        {"cloud.google.com/gke-tpu-accelerator": expected_accel},
+    )
+    self.assertEqual(
+        helper.pod_metadatas["pathways-worker"]["annotations"],
+        {"cloud.google.com/gke-tpu-slice-topology": expected_topology},
+    )
+
+  def test_untwisted_topology_uses_static_slicing(self):
+    static_untwisted = self._create_jobset(
+        tpu_type="tpu7x", topology="4x4x8_untwisted", num_slices=1
+    )
+    static_helper = JobSetManifestHelper(static_untwisted.to_dict())
+    self.assertIn(
+        "--instance_type=tpu7x:4x4x8_untwisted",
+        static_helper.containers["pathways-head"]["pathways-rm"]["args"],
+    )
+    self.assertEqual(
+        static_helper.pod_specs["pathways-worker"]["nodeSelector"],
+        {
+            "cloud.google.com/gke-tpu-accelerator": "tpu7x",
+            "cloud.google.com/gke-tpu-topology": "4x4x8",
+        },
+    )
+    self.assertEqual(
+        static_helper.pod_metadatas["pathways-worker"]["annotations"],
+        {
+            "alpha.jobset.sigs.k8s.io/exclusive-topology": (
+                "cloud.google.com/gke-nodepool"
+            )
+        },
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="unspecified_suffix",
+          topology="4x4x4",
+          expected_instance_type="tpu7x:4x4x4",
+          expected_gke_topology="4x4x4",
+      ),
+      dict(
+          testcase_name="explicit_untwisted_suffix",
+          topology="4x4x8_untwisted",
+          expected_instance_type="tpu7x:4x4x8_untwisted",
+          expected_gke_topology="4x4x8",
+      ),
+      dict(
+          testcase_name="explicit_twisted_suffix",
+          topology="4x4x8_twisted",
+          expected_instance_type="tpu7x:4x4x8_twisted",
+          expected_gke_topology="4x4x8_twisted",
+      ),
+  )
+  def test_explicit_dynamic_slicing(
+      self, topology, expected_instance_type, expected_gke_topology
+  ):
+    pw_jobset = self._create_jobset(
+        tpu_type="tpu7x",
+        topology=topology,
+        num_slices=1,
+        dynamic_slicing=True,
+    )
+    helper = JobSetManifestHelper(pw_jobset.to_dict())
+    self.assertIn(
+        f"--instance_type={expected_instance_type}",
+        helper.containers["pathways-head"]["pathways-rm"]["args"],
+    )
+    self.assertEqual(
+        helper.pod_specs["pathways-worker"]["nodeSelector"],
+        {"cloud.google.com/gke-tpu-accelerator": "tpu7x"},
+    )
+    self.assertEqual(
+        helper.pod_metadatas["pathways-worker"]["annotations"],
+        {"cloud.google.com/gke-tpu-slice-topology": expected_gke_topology},
+    )
+
+  def test_add_worker_topology_with_twisted_and_static_slices(self):
+    pw_jobset = (
+        self._create_jobset(
+            tpu_type="tpu7x",
+            topology="4x4x8_twisted",
+            num_slices=1,
+            dynamic_slicing=True,
+        )
+        .add_worker_topology(
+            tpu_type="tpu7x",
+            topology="4x4x4",
+            num_slices=1,
+            dynamic_slicing=False,
+        )
+        .add_worker_topology(tpu_type="v5e", topology="4x8", num_slices=1)
+        .add_worker_topology(tpu_type="tpu7x", topology="4x4x8", num_slices=1)
+    )
+    helper = JobSetManifestHelper(pw_jobset.to_dict())
+
+    rm_args = helper.containers["pathways-head"]["pathways-rm"]["args"]
+    self.assertIn(
+        "--expected_instances="
+        "tpu7x:4x4x8_twisted,tpu7x:4x4x4,tpuv5e:4x8,tpu7x:4x4x8",
+        rm_args,
+    )
+    self.assertEqual(
+        helper.jobs["pathways-worker-0"]["template"]["spec"]["completions"], 32
+    )
+    self.assertEqual(
+        helper.pod_specs["pathways-worker-0"]["nodeSelector"],
+        {"cloud.google.com/gke-tpu-accelerator": "tpu7x"},
+    )
+    self.assertEqual(
+        helper.pod_metadatas["pathways-worker-0"]["annotations"],
+        {"cloud.google.com/gke-tpu-slice-topology": "4x4x8_twisted"},
+    )
+
+    self.assertEqual(
+        helper.jobs["pathways-worker-1"]["template"]["spec"]["completions"], 16
+    )
+    self.assertEqual(
+        helper.pod_specs["pathways-worker-1"]["nodeSelector"],
+        {
+            "cloud.google.com/gke-tpu-accelerator": "tpu7x",
+            "cloud.google.com/gke-tpu-topology": "4x4x4",
+        },
+    )
+    self.assertEqual(
+        helper.pod_specs["pathways-worker-2"]["nodeSelector"],
+        {
+            "cloud.google.com/gke-tpu-accelerator": "tpu-v5-lite-podslice",
+            "cloud.google.com/gke-tpu-topology": "4x8",
+        },
+    )
+    self.assertEqual(
+        helper.jobs["pathways-worker-3"]["template"]["spec"]["completions"], 32
+    )
+    self.assertEqual(
+        helper.pod_specs["pathways-worker-3"]["nodeSelector"],
+        {"cloud.google.com/gke-tpu-accelerator": "tpu7x"},
+    )
+    self.assertEqual(
+        helper.pod_metadatas["pathways-worker-3"]["annotations"],
+        {"cloud.google.com/gke-tpu-slice-topology": "4x4x8"},
+    )
+
+    with self.assertRaisesRegex(ValueError, "only supported for tpu7x"):
+      pw_jobset.add_worker_topology(
+          tpu_type="v5p",
+          topology="4x4x8",
+          num_slices=1,
+          dynamic_slicing=True,
+      )
+
+    temp_filepath = os.path.join(
+        self.create_tempdir().full_path, "twisted_roundtrip.yaml"
+    )
+    pw_jobset.export_yaml(temp_filepath)
+    imported = jobset.PathwaysJobSet.import_yaml(temp_filepath)
+    self.assertEqual(
+        normalize_k8s_spec(pw_jobset.to_dict()),
+        normalize_k8s_spec(imported.to_dict()),
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="v5e_twisted",
+          tpu_type="v5e",
+          topology="4x4x8_twisted",
+          dynamic_slicing=None,
+          expected_error="only supported for tpu7x",
+      ),
+      dict(
+          testcase_name="v6e_twisted",
+          tpu_type="v6e",
+          topology="4x4x8_twisted",
+          dynamic_slicing=None,
+          expected_error="only supported for tpu7x",
+      ),
+      dict(
+          testcase_name="v5p_twisted",
+          tpu_type="v5p",
+          topology="4x4x8_twisted",
+          dynamic_slicing=None,
+          expected_error="only supported for tpu7x",
+      ),
+      dict(
+          testcase_name="v4_twisted",
+          tpu_type="v4",
+          topology="4x4x8_twisted",
+          dynamic_slicing=None,
+          expected_error="only supported for tpu7x",
+      ),
+      dict(
+          testcase_name="v5p_dynamic_slicing_true",
+          tpu_type="v5p",
+          topology="4x4x8",
+          dynamic_slicing=True,
+          expected_error="only supported for tpu7x",
+      ),
+      dict(
+          testcase_name="v5e_dynamic_slicing_true",
+          tpu_type="v5e",
+          topology="4x8",
+          dynamic_slicing=True,
+          expected_error="only supported for tpu7x",
+      ),
+      dict(
+          testcase_name="2d_twisted_on_tpu7x",
+          tpu_type="tpu7x",
+          topology="4x8_twisted",
+          dynamic_slicing=None,
+          expected_error="requires a 3D topology",
+      ),
+      dict(
+          testcase_name="twisted_with_dynamic_slicing_false",
+          tpu_type="tpu7x",
+          topology="4x4x8_twisted",
+          dynamic_slicing=False,
+          expected_error="requires dynamic_slicing=True",
+      ),
+  )
+  def test_invalid_twisted_topology_configurations(
+      self, tpu_type, topology, dynamic_slicing, expected_error
+  ):
+    with self.assertRaisesRegex(ValueError, expected_error):
+      self._create_jobset(
+          tpu_type=tpu_type,
+          topology=topology,
+          num_slices=1,
+          dynamic_slicing=dynamic_slicing,
+      )
+
 
 if __name__ == "__main__":
   absltest.main()
