@@ -62,6 +62,29 @@ _MAX_RESTARTS = flags.DEFINE_integer(
     " Jobs have an effectively unlimited backoff limit.",
     lower_bound=0,
 )
+_HEAD_NODE_POOL = flags.DEFINE_string(
+    "head_node_pool",
+    "cpu-np",
+    "GKE node pool for the Pathways head (resource manager) pod. Use this"
+    " when the cluster's CPU node pool is not named 'cpu-np'.",
+)
+_HEAD_TOLERATIONS = flags.DEFINE_list(
+    "head_tolerations",
+    [],
+    "Comma-separated tolerations for the Pathways head pod, each in the form"
+    " 'key[=value]:Effect' (e.g. 'cpu-user-pool=true:NoSchedule'). Use this"
+    " when --head_node_pool is tainted.",
+)
+_DEFAULT_HEAD_NODE_POOL = "cpu-np"
+_WORKER_TMP_HOST_PATH = flags.DEFINE_string(
+    "worker_tmp_host_path",
+    "/tmp",
+    "Host path backing the workers' 'shared-tmp' volume (mounted at /tmp in"
+    " the containers). Use this when the cluster restricts hostPath volumes,"
+    " e.g. '/tmp/workspace'.",
+)
+_DEFAULT_WORKER_TMP_HOST_PATH = "/tmp"
+_SHARED_TMP_VOLUME_NAME = "shared-tmp"
 _SIDECAR_SHM_DIR = "/tmp/sidecar_dir"
 # These make the colocated Python sidecar logs as verbose as possible so that
 # issues in the sidecar (e.g. array (de)serialization during checkpointing) can
@@ -177,6 +200,58 @@ def calculate_vms_per_slice(topology: str, chips_per_vm: int) -> int:
     ) from e
 
 
+def parse_toleration(spec: str) -> client.V1Toleration:
+  """Parses a 'key[=value]:Effect' string into a V1Toleration."""
+  key_value, sep, effect = spec.strip().rpartition(":")
+  if not sep or not key_value or not effect:
+    raise ValueError(
+        f"Invalid toleration {spec!r}. Expected 'key[=value]:Effect'."
+    )
+  key, has_value, value = key_value.partition("=")
+  if not key:
+    raise ValueError(f"Invalid toleration {spec!r}: empty key.")
+  if has_value:
+    return client.V1Toleration(
+        key=key, operator="Equal", value=value, effect=effect
+    )
+  return client.V1Toleration(key=key, operator="Exists", effect=effect)
+
+
+def build_head_pod_spec_kwargs(
+    head_node_pool: str, head_tolerations: Sequence[str]
+) -> dict[str, Any] | None:
+  """Returns head pod spec overrides, or None to keep the defaults."""
+  kwargs = {}
+  if head_node_pool and head_node_pool != _DEFAULT_HEAD_NODE_POOL:
+    kwargs["node_selector"] = {jobset.GKE_NODEPOOL_KEY: head_node_pool}
+  if head_tolerations:
+    kwargs["tolerations"] = [parse_toleration(t) for t in head_tolerations]
+  return kwargs or None
+
+
+def build_worker_pod_spec_kwargs(
+    worker_tmp_host_path: str,
+) -> dict[str, Any] | None:
+  """Returns worker pod spec overrides, or None to keep the defaults."""
+  if (
+      not worker_tmp_host_path
+      or worker_tmp_host_path == _DEFAULT_WORKER_TMP_HOST_PATH
+  ):
+    return None
+  # PathwaysJobSet merges volumes by name, so this replaces the default
+  # 'shared-tmp' hostPath volume while keeping its /tmp mount.
+  return {
+      "volumes": [
+          client.V1Volume(
+              name=_SHARED_TMP_VOLUME_NAME,
+              host_path=client.V1HostPathVolumeSource(
+                  path=worker_tmp_host_path, type="DirectoryOrCreate"
+              ),
+          )
+      ]
+  }
+
+
 def deploy_jobset(jobset_yaml: dict[str, Any]) -> None:
   """Deploys the JobSet to the current Kubernetes cluster."""
   try:
@@ -221,8 +296,20 @@ def run_deployment(
     dry_run,
     deploy_func: Callable[[dict[str, Any]], None] = deploy_jobset,
     max_restarts: int = 30,
+    head_node_pool: str = _DEFAULT_HEAD_NODE_POOL,
+    head_tolerations: Sequence[str] = (),
+    worker_tmp_host_path: str = _DEFAULT_WORKER_TMP_HOST_PATH,
 ) -> None:
   """Executes the deployment logic."""
+  head_pod_spec_kwargs = build_head_pod_spec_kwargs(
+      head_node_pool, head_tolerations
+  )
+  extra_jobset_kwargs = {}
+  if head_pod_spec_kwargs:
+    extra_jobset_kwargs["head_pod_spec_kwargs"] = head_pod_spec_kwargs
+  worker_pod_spec_kwargs = build_worker_pod_spec_kwargs(worker_tmp_host_path)
+  if worker_pod_spec_kwargs:
+    extra_jobset_kwargs["worker_pod_spec_kwargs"] = worker_pod_spec_kwargs
   # Use PathwaysJobSet builder instead of YAML template.
   pw_jobset = jobset.PathwaysJobSet(
       name=jobset_name,
@@ -239,6 +326,7 @@ def run_deployment(
       pathways_rm_and_worker_image=(
           server_image or jobset.DEFAULT_PATHWAYS_RM_AND_WORKER_IMAGE
       ),
+      **extra_jobset_kwargs,
   )
 
   if sidecar_image:
@@ -317,6 +405,9 @@ def main(argv: Sequence[str]) -> None:
         sidecar_image=_SIDECAR_IMAGE.value,
         dry_run=_DRY_RUN.value,
         max_restarts=_MAX_RESTARTS.value,
+        head_node_pool=_HEAD_NODE_POOL.value,
+        head_tolerations=_HEAD_TOLERATIONS.value,
+        worker_tmp_host_path=_WORKER_TMP_HOST_PATH.value,
     )
   except ValueError as e:
     _logger.exception("Error: %s", e)
