@@ -75,6 +75,9 @@ _METRIC_DESCRIPTORS = [
 # Maximum number of times to try sending a metric point before dropping it.
 _MAX_SEND_ATTEMPTS = 3
 
+# Maximum time in seconds to wait for the background flusher thread to stop.
+_FLUSHER_JOIN_TIMEOUT_S = 5
+
 
 @dataclasses.dataclass
 class _BufferedPoint:
@@ -128,14 +131,17 @@ class MetricsCollector:
     self._buffer: Dict[str, list[_BufferedPoint]] = {}
     self._last_sent_time: Dict[str, float] = {}
     self._instance_id = str(uuid.uuid4())
-    self._running = True
+    self._stop_event = threading.Event()
+    # Guarded by `self._lock`, so that a point is either buffered before
+    # `close()` drains the buffer or dropped.
+    self._closed = False
     for descriptor in _METRIC_DESCRIPTORS:
       self._create_metric_descriptor(**descriptor)
     self._flusher_thread = threading.Thread(
         target=self._flush_loop, daemon=True
     )
     self._flusher_thread.start()
-    atexit.register(self._shutdown)
+    atexit.register(self.close)
     _logger.info("Metrics collection initialized.")
 
   def _create_time_series_object(
@@ -172,10 +178,10 @@ class MetricsCollector:
     return series
 
   def _flush_loop(self):
-    """Runs continuously to flush the metrics buffer."""
-    while self._running:
+    """Runs continuously to flush the metrics buffer until stopped."""
+    while not self._stop_event.is_set():
       self.flush()
-      time.sleep(1)
+      self._stop_event.wait(1)
 
   def flush(self):
     """Sends any eligible buffered metrics to Cloud Monitoring."""
@@ -219,9 +225,35 @@ class MetricsCollector:
       with self._lock:
         self._buffer.setdefault(metric_type, []).insert(0, point)
 
+  def close(self) -> None:
+    """Stops background flushing and sends all buffered metrics.
+
+    Blocks until every buffered point is sent or dropped. Cloud Monitoring
+    accepts at most one point per time series every 10 seconds, so this can
+    take about 10.5 seconds for each point still queued for a metric. Metrics
+    recorded after this call are dropped.
+
+    This is safe to call more than once. If it is never called, it runs when
+    the interpreter exits.
+    """
+    with self._lock:
+      if self._closed:
+        return
+      self._closed = True
+    atexit.unregister(self.close)
+    self._stop_event.set()
+    if self._flusher_thread is not threading.current_thread():
+      self._flusher_thread.join(timeout=_FLUSHER_JOIN_TIMEOUT_S)
+      if self._flusher_thread.is_alive():
+        _logger.warning(
+            "Metrics flusher thread did not stop within %s seconds.",
+            _FLUSHER_JOIN_TIMEOUT_S,
+        )
+    self._shutdown()
+
   def _shutdown(self):
     """Synchronously drains the final state of the queue before exiting."""
-    self._running = False
+    self._stop_event.set()
     # Holding the flush lock waits for any flush in progress on the flusher
     # thread, so that a point it puts back after a failure is still drained
     # here, and keeps that thread from flushing until the drain is done.
@@ -257,7 +289,7 @@ class MetricsCollector:
       value_type: str,
       metric_labels: Dict[str, str] | None = None,
   ):
-    """Queues a single metric in the buffer."""
+    """Queues a single metric in the buffer, or drops it if closed."""
     default_labels = {"client_instance_id": self._instance_id}
     default_labels["cluster_name"] = self.cluster_name
     if self.job_name:
@@ -270,16 +302,23 @@ class MetricsCollector:
         (value, value_type, default_labels),
     )
     with self._lock:
-      if metric_type not in self._buffer:
-        self._buffer[metric_type] = []
-      _logger.info(
-          "Successfully buffered metric %s: %s",
+      closed = self._closed
+      if not closed:
+        self._buffer.setdefault(metric_type, []).append(
+            _BufferedPoint(value, value_type, default_labels)
+        )
+    if closed:
+      _logger.warning(
+          "Metrics collector is closed. Dropping metric %s: %s",
           metric_type,
-          (value, value_type, default_labels),
+          value,
       )
-      self._buffer[metric_type].append(
-          _BufferedPoint(value, value_type, default_labels)
-      )
+      return
+    _logger.info(
+        "Successfully buffered metric %s: %s",
+        metric_type,
+        (value, value_type, default_labels),
+    )
 
   def _transmit(
       self,

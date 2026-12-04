@@ -248,7 +248,7 @@ class MetricsCollectorTest(absltest.TestCase):
     mock_client = mock.Mock()
     mock_client_class.return_value = mock_client
     collector = metrics_collector.MetricsCollector("gcp_project", "gke_cluster")
-    collector._running = False
+    collector._stop_event.set()
     collector._flusher_thread.join()
     return collector, mock_client
 
@@ -414,6 +414,87 @@ class MetricsCollectorTest(absltest.TestCase):
 
     self.assertEqual(mock_client.create_time_series.call_count, 2)
     self.assertNotIn("capacity_in_use", collector._buffer)
+
+  @mock.patch.object(metrics_collector.atexit, "unregister", autospec=True)
+  @mock.patch.object(metrics_collector.atexit, "register", autospec=True)
+  @mock.patch(
+      "pathwaysutils.experimental.shared_pathways_service.metrics_collector.monitoring_v3.MetricServiceClient"
+  )
+  def test_close_stops_flusher_drains_queue_and_unregisters_atexit(
+      self, mock_client_class, mock_register, mock_unregister
+  ):
+    mock_client = mock.Mock()
+    mock_client_class.return_value = mock_client
+    collector = metrics_collector.MetricsCollector("gcp_project", "gke_cluster")
+    mock_register.assert_called_once_with(collector.close)
+    collector.record_capacity_in_use(16)
+    collector.record_capacity_in_use(0)
+
+    current_time = [1000.0]
+
+    def mock_sleep_func(seconds):
+      current_time[0] += seconds
+
+    with mock.patch("time.sleep", side_effect=mock_sleep_func):
+      with mock.patch("time.time", side_effect=lambda: current_time[0]):
+        collector.close()
+
+    self.assertFalse(collector._flusher_thread.is_alive())
+    self.assertEqual(mock_client.create_time_series.call_count, 2)
+    _, kwargs = mock_client.create_time_series.call_args
+    self.assertEqual(kwargs["time_series"][0].points[0].value.int64_value, 0)
+    mock_unregister.assert_called_once_with(collector.close)
+
+  @mock.patch.object(metrics_collector.atexit, "unregister", autospec=True)
+  @mock.patch(
+      "pathwaysutils.experimental.shared_pathways_service.metrics_collector.monitoring_v3.MetricServiceClient"
+  )
+  def test_close_is_idempotent(self, mock_client_class, mock_unregister):
+    mock_client_class.return_value = mock.Mock()
+    collector = metrics_collector.MetricsCollector("gcp_project", "gke_cluster")
+
+    collector.close()
+    collector.close()
+
+    mock_unregister.assert_called_once_with(collector.close)
+
+  @mock.patch(
+      "pathwaysutils.experimental.shared_pathways_service.metrics_collector.monitoring_v3.MetricServiceClient"
+  )
+  def test_record_after_close_is_dropped(self, mock_client_class):
+    mock_client = mock.Mock()
+    mock_client_class.return_value = mock_client
+    collector = metrics_collector.MetricsCollector("gcp_project", "gke_cluster")
+    collector.close()
+
+    collector.record_active_user(True)
+
+    self.assertEmpty(collector._buffer)
+    mock_client.create_time_series.assert_not_called()
+
+  @mock.patch(
+      "pathwaysutils.experimental.shared_pathways_service.metrics_collector.monitoring_v3.MetricServiceClient"
+  )
+  def test_record_during_close_is_sent_or_dropped(self, mock_client_class):
+    mock_client = mock.Mock()
+    mock_client_class.return_value = mock_client
+    collector = metrics_collector.MetricsCollector("gcp_project", "gke_cluster")
+    record_thread = threading.Thread(
+        target=collector.record_capacity_in_use, args=(0,)
+    )
+    close_thread = threading.Thread(target=collector.close)
+
+    # Start both while holding the buffer lock, so that they race for it.
+    with collector._lock:
+      record_thread.start()
+      close_thread.start()
+    record_thread.join()
+    close_thread.join()
+
+    # The point was either buffered before the drain and sent, or dropped.
+    # Either way, nothing is left in the buffer.
+    self.assertEmpty(collector._buffer)
+    self.assertLessEqual(mock_client.create_time_series.call_count, 1)
 
 
 if __name__ == "__main__":
