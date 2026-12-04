@@ -239,6 +239,181 @@ class DeployPathwaysServiceTest(parameterized.TestCase):
         {"restartStrategy": "Recreate", "maxRestarts": 3},
     )
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="key_value",
+          spec="cpu-user-pool=true:NoSchedule",
+          expected=dict(
+              key="cpu-user-pool",
+              operator="Equal",
+              value="true",
+              effect="NoSchedule",
+          ),
+      ),
+      dict(
+          testcase_name="key_only",
+          spec="dedicated:NoExecute",
+          expected=dict(
+              key="dedicated", operator="Exists", value=None, effect="NoExecute"
+          ),
+      ),
+  )
+  def test_parse_toleration_valid(self, spec, expected):
+    toleration = deploy_pathways_service.parse_toleration(spec)
+    self.assertEqual(toleration.key, expected["key"])
+    self.assertEqual(toleration.operator, expected["operator"])
+    self.assertEqual(toleration.value, expected["value"])
+    self.assertEqual(toleration.effect, expected["effect"])
+
+  @parameterized.named_parameters(
+      dict(testcase_name="no_effect", spec="key=value"),
+      dict(testcase_name="empty_effect", spec="key=value:"),
+      dict(testcase_name="empty_key", spec="=value:NoSchedule"),
+      dict(testcase_name="empty", spec=""),
+  )
+  def test_parse_toleration_invalid(self, spec):
+    with self.assertRaises(ValueError):
+      deploy_pathways_service.parse_toleration(spec)
+
+  def test_build_head_pod_spec_kwargs_defaults_return_none(self):
+    self.assertIsNone(
+        deploy_pathways_service.build_head_pod_spec_kwargs("cpu-np", [])
+    )
+
+  @mock.patch.object(gke_utils, "get_current_cluster_and_project")
+  def test_run_deployment_head_node_pool_and_tolerations(self, mock_detect):
+    mock_detect.return_value = ("test-cluster", "test-project")
+    mock_deploy = mock.MagicMock()
+
+    deploy_pathways_service.run_deployment(
+        tpu_type="v5e",
+        topology="4x8",
+        num_slices=2,
+        jobset_name="test-jobset",
+        gcs_bucket="gs://test-bucket",
+        server_image="server-image",
+        sidecar_image=None,
+        dry_run=False,
+        deploy_func=mock_deploy,
+        head_node_pool="cpu-user-pool",
+        head_tolerations=["cpu-user-pool=true:NoSchedule"],
+    )
+
+    jobset_config = mock_deploy.call_args.args[0]
+    head_job = next(
+        j
+        for j in jobset_config["spec"]["replicatedJobs"]
+        if j["name"] == "pathways-head"
+    )
+    head_pod_spec = head_job["template"]["spec"]["template"]["spec"]
+    self.assertEqual(
+        head_pod_spec["nodeSelector"],
+        {"cloud.google.com/gke-nodepool": "cpu-user-pool"},
+    )
+    self.assertEqual(
+        head_pod_spec["tolerations"],
+        [{
+            "key": "cpu-user-pool",
+            "operator": "Equal",
+            "value": "true",
+            "effect": "NoSchedule",
+        }],
+    )
+
+  @mock.patch.object(gke_utils, "get_current_cluster_and_project")
+  def test_run_deployment_default_head_node_pool(self, mock_detect):
+    mock_detect.return_value = ("test-cluster", "test-project")
+    mock_deploy = mock.MagicMock()
+
+    deploy_pathways_service.run_deployment(
+        tpu_type="v5e",
+        topology="4x8",
+        num_slices=2,
+        jobset_name="test-jobset",
+        gcs_bucket="gs://test-bucket",
+        server_image="server-image",
+        sidecar_image=None,
+        dry_run=False,
+        deploy_func=mock_deploy,
+    )
+
+    jobset_config = mock_deploy.call_args.args[0]
+    head_job = next(
+        j
+        for j in jobset_config["spec"]["replicatedJobs"]
+        if j["name"] == "pathways-head"
+    )
+    head_pod_spec = head_job["template"]["spec"]["template"]["spec"]
+    self.assertEqual(
+        head_pod_spec["nodeSelector"],
+        {"cloud.google.com/gke-nodepool": "cpu-np"},
+    )
+    self.assertNotIn("tolerations", head_pod_spec)
+
+  @mock.patch.object(gke_utils, "get_current_cluster_and_project")
+  def test_run_deployment_worker_tmp_host_path(self, mock_detect):
+    mock_detect.return_value = ("test-cluster", "test-project")
+    mock_deploy = mock.MagicMock()
+
+    deploy_pathways_service.run_deployment(
+        tpu_type="v5e",
+        topology="4x8",
+        num_slices=2,
+        jobset_name="test-jobset",
+        gcs_bucket="gs://test-bucket",
+        server_image="server-image",
+        sidecar_image=None,
+        dry_run=False,
+        deploy_func=mock_deploy,
+        worker_tmp_host_path="/tmp/workspace",
+    )
+
+    jobset_config = mock_deploy.call_args.args[0]
+    worker_job = next(
+        j
+        for j in jobset_config["spec"]["replicatedJobs"]
+        if j["name"] == "pathways-worker"
+    )
+    worker_pod_spec = worker_job["template"]["spec"]["template"]["spec"]
+    shared_tmp = [
+        v for v in worker_pod_spec["volumes"] if v["name"] == "shared-tmp"
+    ]
+    self.assertEqual(
+        shared_tmp,
+        [{
+            "name": "shared-tmp",
+            "hostPath": {"path": "/tmp/workspace", "type": "DirectoryOrCreate"},
+        }],
+    )
+    worker_container = next(
+        c
+        for c in worker_pod_spec["containers"]
+        if c["name"] == "pathways-worker"
+    )
+    self.assertIn(
+        {"name": "shared-tmp", "mountPath": "/tmp"},
+        worker_container["volumeMounts"],
+    )
+
+  def test_build_worker_pod_spec_kwargs_default_returns_none(self):
+    self.assertIsNone(
+        deploy_pathways_service.build_worker_pod_spec_kwargs("/tmp")
+    )
+
+  @mock.patch.object(deploy_pathways_service, "run_deployment", autospec=True)
+  def test_main_passes_head_flags(self, mock_run_deployment):
+    with flagsaver.flagsaver(
+        head_node_pool="cpu-user-pool",
+        head_tolerations=["cpu-user-pool=true:NoSchedule"],
+    ):
+      deploy_pathways_service.main(["deploy_pathways_service"])
+
+    kwargs = mock_run_deployment.call_args.kwargs
+    self.assertEqual(kwargs["head_node_pool"], "cpu-user-pool")
+    self.assertEqual(
+        kwargs["head_tolerations"], ["cpu-user-pool=true:NoSchedule"]
+    )
+
   def test_run_deployment_colocated_python_sidecar(self):
     captured_config = {}
 
