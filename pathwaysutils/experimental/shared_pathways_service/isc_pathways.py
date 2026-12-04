@@ -37,6 +37,10 @@ PROXY_FILEPATH = os.path.join(
 # networking configurations to allow multiple proxies per node if needed.
 PROXY_SERVER_PORT = 29_000
 
+# Maximum time in seconds to wait for the placement thread to stop during
+# cleanup, after its log stream has been terminated.
+_PLACEMENT_THREAD_JOIN_TIMEOUT_S = 5
+
 _JAX_PLATFORMS_KEY = "jax_platforms"
 _JAX_PLATFORM_PROXY = "proxy"
 _JAX_BACKEND_TARGET_KEY = "jax_backend_target"
@@ -185,8 +189,22 @@ def _wait_for_placement(
     metrics_collector_inst: Any = None,
     start_time: float | None = None,
     total_chips: int = 0,
+    placement_complete: threading.Event | None = None,
 ) -> None:
-  """Waits for the placement to be complete by checking proxy logs."""
+  """Waits for the placement to be complete by checking proxy logs.
+
+  Args:
+    log_process: The process streaming the proxy pod logs.
+    num_slices: The number of slices to wait for.
+    metrics_collector_inst: The metrics collector to report placement to.
+    start_time: The time at which the capacity request started.
+    total_chips: The total number of chips requested.
+    placement_complete: If given, set once all slices are placed and the
+      placement metrics are recorded.
+
+  Raises:
+    RuntimeError: If the log streaming process has no stdout.
+  """
   _logger.info("Streaming proxy logs until the placement is complete...")
   keywords = [
       "placement",
@@ -221,12 +239,15 @@ def _wait_for_placement(
         )
       else:
         _logger.info("TPU placement for %d slice(s) complete!", num_slices)
+        metrics_collector_inst.record_user_waiting(False)
         metrics_collector_inst.record_active_user(True)
         metrics_collector_inst.record_capacity_in_use(total_chips)
         if start_time:
           duration = time.time() - start_time
           metrics_collector_inst.record_assignment_time(duration)
           metrics_collector_inst.record_successful_request()
+        if placement_complete is not None:
+          placement_complete.set()
         break
 
 
@@ -262,6 +283,7 @@ class _ISCPathways:
     metrics_collector: The metrics collector instance if enabled.
     start_time: The start time of the TPU assignment.
     total_chips: The total number of TPU chips expected across all instances.
+    placement_complete: Set once all TPU slices are placed.
   """
 
   def __init__(
@@ -290,6 +312,7 @@ class _ISCPathways:
     self.proxy_pod_name: str = ""
     self._port_forward_process = None
     self._log_process = None
+    self._placement_thread: threading.Thread | None = None
     self._proxy_port = None
     self.proxy_server_image = proxy_server_image
     self.proxy_options = proxy_options or ProxyOptions()
@@ -311,6 +334,7 @@ class _ISCPathways:
     self._old_jax_backend_target_config = None
     self.total_chips = self._get_total_chips()
     self._proxy_deployed = False
+    self.placement_complete = threading.Event()
     self._cleaned_up = False
     self._cleanup_lock = threading.Lock()
     self._original_signal_handlers: dict[signal.Signals, Any] = {}
@@ -532,6 +556,15 @@ class _ISCPathways:
         finally:
           self._log_process = None
 
+      # Ending the log stream stops `_wait_for_placement`. Wait for it so that
+      # it cannot record placement metrics after the final ones below.
+      if (
+          self._placement_thread is not None
+          and self._placement_thread is not threading.current_thread()
+      ):
+        self._placement_thread.join(timeout=_PLACEMENT_THREAD_JOIN_TIMEOUT_S)
+      self._record_final_metrics()
+
       # Delete the proxy GKE job.
       if self._proxy_job_name and self._proxy_deployed:
         _logger.info("Deleting Pathways proxy...")
@@ -554,6 +587,23 @@ class _ISCPathways:
           _JAX_BACKEND_TARGET_KEY, self._old_jax_backend_target_config
       )
       _logger.info("JAX variables restored.")
+
+      # Send the buffered metrics last, since this can wait for the Cloud
+      # Monitoring sampling window and should not delay releasing resources.
+      self.metrics_collector.close()
+
+  def _record_final_metrics(self) -> None:
+    """Records the metric values for the end of this session.
+
+    Gauges keep their last value until the time series goes stale, so reset
+    the ones that this session set to a non-zero value.
+    """
+    if self.placement_complete.is_set():
+      self.metrics_collector.record_active_user(False)
+      self.metrics_collector.record_capacity_in_use(0)
+    elif self._proxy_deployed:
+      # The user was waiting for capacity and never got it.
+      self.metrics_collector.record_user_waiting(False)
 
 
 def _get_username() -> str:
@@ -698,10 +748,12 @@ def connect(
               t.metrics_collector,
               t.start_time,
               t.total_chips,
+              t.placement_complete,
           ),
           daemon=True,
       )
       placement_thread.start()
+      t._placement_thread = placement_thread  # pylint: disable=protected-access
     else:
       _logger.warning(
           "proxy_pod_name not set on _ISCPathways instance, skipping background"
