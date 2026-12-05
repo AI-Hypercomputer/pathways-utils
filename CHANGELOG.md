@@ -23,6 +23,27 @@ To release a new version (e.g. from `1.0.0` -> `2.0.0`):
 
 ## [Unreleased]
 
+## [0.1.15] - 2026-12-04
+## What's Changed
+* Set the default device for the whole process in elastic_retry. (850fd71c)
+* Use --virtual_instances in the Shared Pathways Service proxy. (8ad68f6c)
+* Remove legacy persistence code from pathwaysutils. (281e4f73)
+* 3D twisted torus topologies on `tpu7x` require GKE Dynamic Slicing. (90dd3fbf, f3dbfd49)
+* Remove unused imports and dependencies in elastic module. by @copybara-service[bot] in https://github.com/AI-Hypercomputer/pathways-utils/pull/389
+* Update mock Pathways server image URI in isc_pathways_test to cloud-pathways. by @copybara-service[bot] in https://github.com/AI-Hypercomputer/pathways-utils/pull/387
+* Enable external sidecar flag on Pathways proxy when adding sidecars. by @copybara-service[bot] in https://github.com/AI-Hypercomputer/pathways-utils/pull/388
+* Accept local paths as profiling trace locations. by @copybara-service[bot] in https://github.com/AI-Hypercomputer/pathways-utils/pull/397
+* Fix JAX nightly CI dependency installation by @lukebaumann in https://github.com/AI-Hypercomputer/pathways-utils/pull/396
+* Remove unused orbax-checkpoint dependency by @lukebaumann in https://github.com/AI-Hypercomputer/pathways-utils/pull/394
+* Add JAX 0.12.1 to test matrix by @lukebaumann in https://github.com/AI-Hypercomputer/pathways-utils/pull/395
+* Exclude Python 3.11 from JAX nightly test matrix by @lukebaumann in https://github.com/AI-Hypercomputer/pathways-utils/pull/400
+* Emit DeprecationWarning for max_retries in elastic.Manager.elastic_retry by @copybara-service[bot] in https://github.com/AI-Hypercomputer/pathways-utils/pull/401
+* Add public session accessors to isc_pathways.connect() by @copybara-service[bot] in https://github.com/AI-Hypercomputer/pathways-utils/pull/399
+* Retry Shared Pathways Service metrics after transient write failures by @copybara-service[bot] in https://github.com/AI-Hypercomputer/pathways-utils/pull/403
+* Add `MetricsCollector.close()` to stop the Shared Pathways Service metrics flusher by @copybara-service[bot] in https://github.com/AI-Hypercomputer/pathways-utils/pull/404
+* Reset Shared Pathways Service usage metrics when a session ends by @copybara-service[bot] in https://github.com/AI-Hypercomputer/pathways-utils/pull/405
+* Add PathwaysJobSet.with_metrics() to export Pathways metrics. by @copybara-service[bot] in https://github.com/AI-Hypercomputer/pathways-utils/pull/406
+
 ## [0.1.14] - 2026-11-06
 ## What's Changed
 * Add `PathwaysJobSet.add_external_sidecar` and wrap it in `add_colocated_python`. by @copybara-service[bot] in https://github.com/AI-Hypercomputer/pathways-utils/pull/354
