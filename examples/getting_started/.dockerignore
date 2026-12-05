@@ -1,0 +1,8 @@
+# For local docker builds. Cloud Build gets only what .gcloudignore lets
+# through, and this file stays behind.
+*
+!requirements.lock
+!pw/
+!scripts/fetch_model.sh
+**/__pycache__
+**/.*

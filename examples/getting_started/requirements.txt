@@ -1,0 +1,43 @@
+# Python dependencies of the sample, for Python 3.12.
+#
+# The image installs requirements.lock, which scripts/lock.sh resolves from
+# this file in Cloud Build: every package at a fixed version, checked against
+# its hashes. scripts/test.sh and scripts/connect.sh install this file directly
+# in .venv.
+#
+# Two packages aren't listed here, because scripts/common.sh pins them:
+# - jax: its version comes from PATHWAYS_TAG, so the client matches a version
+#   the Pathways server image supports (jax-0.12.0.1 installs
+#   jax[tpu]==0.12.0.1 in the image).
+# - flax: it's installed from FLAX_COMMIT, the same commit as the Gemma example.
+
+# The Gemma example's requirements.txt, without flax and jax.
+absl-py~=2.2
+clu==0.0.12
+mlcroissant~=1.0
+numpy~=2.3
+optax~=0.2
+sentencepiece~=0.2
+jaxtyping~=0.3
+# tensorflow-cpu publishes wheels only for Linux x86_64 and Windows. On arm64
+# Linux, the venv gets tensorflow instead. The image is Linux x86_64, so it
+# keeps tensorflow-cpu.
+tensorflow-cpu~=2.20; sys_platform == "linux" and platform_machine == "x86_64"
+tensorflow~=2.20; sys_platform != "linux" or platform_machine != "x86_64"
+tensorflow-datasets~=4.9
+grain~=0.2
+# The example asks for orbax-checkpoint[gcp], but orbax-checkpoint 0.12 has no
+# gcp extra, so the extra is left out.
+orbax-checkpoint~=0.11
+google-cloud-storage~=3.9
+
+# Needed at runtime but missing from the example's list: clu's metric writers
+# import tensorboard, and tfds.data_source reads the ArrayRecord files that
+# scripts/setup.sh prepares.
+tensorboard~=2.20
+importlib_resources
+array_record
+
+# The Pathways client library: the Pathways profiler, and the proxy backend for
+# JAX versions before 0.12.
+pathwaysutils==0.1.14

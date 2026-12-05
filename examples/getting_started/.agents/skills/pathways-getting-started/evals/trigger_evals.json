@@ -1,0 +1,42 @@
+[
+  {
+    "query": "I just cloned pathways-utils and opened examples/getting_started. Can you walk me through it? I know PyTorch DDP but I've never used JAX or TPUs.",
+    "should_trigger": true
+  },
+  {
+    "query": "teach me pathways step by step using this sample, i want to understand what the head node does",
+    "should_trigger": true
+  },
+  {
+    "query": "I already ran ./scripts/setup.sh yesterday and the cluster is up. Take me through the Pathways train run and explain what's different from McJAX.",
+    "should_trigger": true
+  },
+  {
+    "query": "How can one Python process drive every chip on two TPU v5e slices? Show me with the code in this folder.",
+    "should_trigger": true
+  },
+  {
+    "query": "SLICES=2 ./scripts/run.sh pathways train says SLICES=2 needs both TPU node pools RUNNING. What do I do?",
+    "should_trigger": true
+  },
+  {
+    "query": "I want to try connect.sh so I can run JAX from my laptop against the TPUs. Help me do it safely and tell me what it costs.",
+    "should_trigger": true
+  },
+  {
+    "query": "Add a unit test in tests/multislice_test.py for a mesh with three slices.",
+    "should_trigger": false
+  },
+  {
+    "query": "Port my MaxText training config to run on Pathways on GKE with 64 v5p chips.",
+    "should_trigger": false
+  },
+  {
+    "query": "What's the difference between jax.jit and jax.pmap? Just explain, no cluster.",
+    "should_trigger": false
+  },
+  {
+    "query": "Bump PATHWAYS_TAG to the next jax release in .env.example and regenerate requirements.lock.",
+    "should_trigger": false
+  }
+]

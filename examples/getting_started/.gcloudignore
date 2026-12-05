@@ -1,0 +1,12 @@
+# The image build of scripts/setup.sh uploads only what the image needs to
+# Cloud Build, which is also what the image tag hashes.
+/*
+!/Dockerfile
+!/requirements.lock
+!/pw/
+!/scripts/
+/scripts/*
+!/scripts/fetch_model.sh
+**/__pycache__/
+# Editor and Finder files, which the image tag doesn't hash either.
+**/.*

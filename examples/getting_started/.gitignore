@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+# pytest's cache, written by scripts/test.sh.
+.pytest_cache/
+.env
+.venv/
+# gcluster, downloaded on first use.
+.tools/
+# The Flax Gemma example, downloaded by scripts/fetch_model.sh.
+model/
+# The cluster's kubeconfig, written by scripts/setup.sh.
+.kube/
+# Cluster Toolkit deployment folder, with the Terraform state.
+.deploy/
+# Profiles that you download to open in XProf.
+traces/

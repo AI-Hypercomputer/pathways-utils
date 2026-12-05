@@ -1,0 +1,53 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# scripts/lock.sh: resolves requirements.lock, the exact packages of the
+# sample's image, with their hashes. It runs in Cloud Build on the image's
+# base, so the lock fits the image: Linux x86_64 and Python 3.12. The step
+# resolves requirements.txt, the only file lock.sh uploads, plus the two pins
+# that scripts/common.sh sets: jax from PATHWAYS_TAG and flax from FLAX_COMMIT.
+#
+# uv can't hash a git checkout, so --no-emit-package leaves flax out of the
+# lock. Its dependencies stay in. The image installs flax from its commit.
+#
+# The build writes the lock to _LOCK_DIR in the sample's bucket, and lock.sh
+# copies it into the repo. Like the other builds, it runs as the build service
+# account and writes its logs to the sample's bucket only (GCS_ONLY).
+steps:
+- name: python:3.12-slim-trixie@sha256:a0f57064cbdcd6285fa45f51237ab0b35ea8ebaed06a1f5973e89e19dfb86704
+  entrypoint: bash
+  env:
+  - UV_PYTHON_DOWNLOADS=never
+  args:
+  - -euo
+  - pipefail
+  - -c
+  - |
+    apt-get update -qq
+    apt-get install -y -qq --no-install-recommends git >/dev/null
+    pip install --no-cache-dir --quiet uv==0.11.26
+    printf '%s\n' 'jax[tpu]==${_JAX_VERSION}' \
+      'flax @ git+https://github.com/google/flax.git@${_FLAX_COMMIT}' \
+      > image-pins.txt
+    uv pip compile --generate-hashes --python-version 3.12 \
+      --python-platform x86_64-manylinux_2_36 --no-emit-package flax \
+      --custom-compile-command './scripts/lock.sh' \
+      requirements.txt image-pins.txt -o requirements.lock
+artifacts:
+  objects:
+    location: ${_LOCK_DIR}
+    paths: [requirements.lock]
+options:
+  logging: GCS_ONLY
+timeout: 1200s

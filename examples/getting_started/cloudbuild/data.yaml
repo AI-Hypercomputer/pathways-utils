@@ -1,0 +1,47 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# The data of the sample: scripts/setup.sh runs pw/data.py once, in the
+# sample's image, on a Cloud Build machine. It writes lm1b as ArrayRecord, the
+# SentencePiece vocab and the packed training rows to the bucket. The step
+# starts the image with `docker run` for two reasons: a large /dev/shm, because
+# Grain's packing workers pass batches through shared memory and a plain step
+# gets Docker's 64 MB, and --network=cloudbuild, which gives the container the
+# credentials of the build service account that setup.sh creates. That account
+# can write the sample's bucket.
+#
+# A build that runs as your own service account needs a logs bucket of your
+# own: setup.sh passes the sample's bucket with --gcs-log-dir, and GCS_ONLY
+# writes the logs there only.
+steps:
+- name: gcr.io/cloud-builders/docker
+  args:
+  - run
+  - --rm
+  - --network=cloudbuild
+  - --shm-size=16g
+  - --env=JAX_PLATFORMS=cpu
+  - ${_IMAGE}
+  - python
+  - -m
+  - pw.data
+  - --tfds_data_dir=${_TFDS}
+  - --vocab_out=${_VOCAB}
+  - --packed_out=${_PACKED}
+  - --pack_workers=8
+options:
+  machineType: E2_HIGHCPU_32
+  diskSizeGb: 100
+  logging: GCS_ONLY
+timeout: 7200s

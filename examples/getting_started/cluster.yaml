@@ -1,0 +1,188 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Adapted from Cluster Toolkit v1.107.0 examples/gke-tpu-v5e/gke-tpu-v5e.yaml.
+# Changes:
+# - Spot capacity instead of a reservation, the swap the upstream README
+#   describes.
+# - Defaults for this sample: 2 slices with a 2x4 topology, each 2 hosts with 4
+#   chips.
+# - The system and CPU node pools pinned to the TPU zone.
+# - The service accounts' project roles as variables. Both default to
+#   container.defaultNodeServiceAccount only, instead of upstream's lists.
+# - No firewall rule for SSH through IAP.
+# - The control plane's DNS endpoint, so kubectl and gcluster need no
+#   allowlisted IP.
+# scripts/setup.sh passes project_id, deployment_name, region, zone,
+# authorized_cidr and spot.
+
+blueprint_name: pathways-getting-started
+
+vars:
+  project_id:
+  deployment_name: pathways-sample
+  region:
+  zone:
+
+  # Two slices from the start: a job uses one, or both with SLICES=2.
+  num_slices: 2
+  # ct5lp-hightpu-4t has 4 chips per VM, so a 2x4 slice is 2 hosts.
+  machine_type: ct5lp-hightpu-4t
+  tpu_topology: 2x4
+  spot: true
+
+  # The one address range that can reach the API server's IP endpoint:
+  # AUTHORIZED_CIDR, or your public IP/32 when it's unset. Terraform uses that
+  # endpoint, under scripts/setup.sh and scripts/cleanup.sh. 0.0.0.0/0 opens
+  # it to any address. IAM still applies, but use it only for a cluster that
+  # you delete within hours.
+  authorized_cidr:
+
+  system_node_pool_disk_size_gb: 200
+  v5e_node_pool_disk_size_gb: 100
+
+  # Accelerator type for Kueue configuration
+  accelerator_type: tpu-v5-lite-podslice
+
+  # Provisions the CPU node pool (cpu-np) for the Pathways head, and configures
+  # Kueue for it.
+  enable_pathways_for_tpus: true
+
+  # The namespace to be configured for running workloads
+  user_namespace: default
+
+  # Project roles for the two service accounts this blueprint creates. TPU
+  # nodes run as gke-np-sa, and the system and CPU nodes run as gke-wl-sa.
+  # gcluster runs TPU and Pathways pods with hostNetwork, so they act as their
+  # node's account, not through Workload Identity. Every job's code holds these
+  # roles, so the defaults are only container.defaultNodeServiceAccount (the
+  # module adds roles/). GKE documents it as the minimum for node service
+  # accounts, and it covers logging and monitoring. Upstream grants project
+  # wide roles such as storage.admin and container.admin instead. Bucket and
+  # repository access come from the node grants of scripts/setup.sh.
+  node_sa_roles:
+  - container.defaultNodeServiceAccount
+  workload_sa_roles:
+  - container.defaultNodeServiceAccount
+
+
+deployment_groups:
+- group: primary
+  modules:
+  - id: gke-tpu-v5e-net
+    source: modules/network/vpc
+    settings:
+      # The sample never uses SSH, so no firewall rule opens port 22 to IAP.
+      enable_iap_ssh_ingress: false
+      subnetworks:
+      - subnet_name: $(vars.deployment_name)-sub-0
+        subnet_region: $(vars.region)
+        subnet_ip: 192.168.0.0/18
+      secondary_ranges_list:
+      - subnetwork_name: $(vars.deployment_name)-sub-0
+        ranges:
+        - range_name: pods
+          ip_cidr_range: 10.4.0.0/14
+        - range_name: services
+          ip_cidr_range: 10.0.32.0/20
+      firewall_rules:
+      - name: $(vars.deployment_name)-internal-0
+        ranges: [192.168.0.0/18]
+        allow:
+        - protocol: tcp
+          ports: ["0-65535"]
+        - protocol: udp
+          ports: ["0-65535"]
+        - protocol: icmp
+
+  - id: node_pool_service_account
+    source: modules/project/service-account
+    settings:
+      name: gke-np-sa
+      project_roles: $(vars.node_sa_roles)
+
+  - id: workload_service_account
+    source: modules/project/service-account
+    settings:
+      name: gke-wl-sa
+      project_roles: $(vars.workload_sa_roles)
+
+  - id: gke-tpu-v5e-cluster
+    source: modules/scheduler/gke-cluster
+    use: [gke-tpu-v5e-net, workload_service_account]
+    settings:
+      system_node_pool_machine_type: "n2-standard-8"
+      system_node_pool_disk_size_gb: $(vars.system_node_pool_disk_size_gb)
+      system_node_pool_taints: []
+      # The CPU node pool (cpu-np, n4-standard-64) goes in the same zones.
+      # Unset, they span every zone in the region, and the deploy fails in any
+      # zone that has no n4 machines.
+      system_node_pool_zones: [$(vars.zone)]
+      enable_private_endpoint: false # Allows access from authorized public IPs
+      # A *.gke.goog name for the API server that checks IAM instead of the
+      # caller's IP. scripts/setup.sh points kubectl and gcluster at it, so
+      # jobs, logs and port forwarding work from any network.
+      enable_external_dns_endpoint: true
+      enable_private_ipv6_google_access: false
+      configure_workload_identity_sa: true
+      namespace: $(vars.user_namespace)
+      enable_ml_diagnostics: true
+      enable_pathways_for_tpus: $(vars.enable_pathways_for_tpus)
+      master_authorized_networks:
+      # Terraform reaches the IP endpoint from here.
+      - cidr_block: $(vars.authorized_cidr)
+        display_name: "kubectl-access-network"
+      # Cluster versions cannot be updated through the toolkit after creation
+      # Please manage cluster version from the Google Cloud Console directly
+      version_prefix: "1.35."
+      release_channel: REGULAR
+      maintenance_exclusions:
+      - name: no-minor-or-node-upgrades-indefinite
+        exclusion_scope: NO_MINOR_OR_NODE_UPGRADES
+        exclusion_end_time_behavior: UNTIL_END_OF_SUPPORT
+    outputs: [instructions]
+
+  - id: gke-tpu-v5e-pool
+    source: modules/compute/gke-node-pool
+    use: [gke-tpu-v5e-cluster, node_pool_service_account]
+    settings:
+      num_slices: $(vars.num_slices)
+      name: gke-tpu-v5e-pool
+      disk_type: pd-balanced
+      machine_type: $(vars.machine_type)
+      auto_upgrade: true
+      zones: [$(vars.zone)]
+      disk_size_gb: $(vars.v5e_node_pool_disk_size_gb)
+      spot: $(vars.spot)
+      placement_policy:
+        type: COMPACT
+        tpu_topology: $(vars.tpu_topology)
+    outputs: [instructions]
+
+  - id: workload-manager-install
+    source: modules/management/kubectl-apply
+    use: [gke-tpu-v5e-cluster]
+    settings:
+      kueue:
+        install: true
+        config_template_vars:
+          tpu_quota: $(vars.num_slices * gke-tpu-v5e-pool.node_count_static *
+            gke-tpu-v5e-pool.tpu_chips_per_node)
+          accelerator_type: $(vars.accelerator_type)
+          tpu_topology: $(vars.tpu_topology)
+          namespace: $(vars.user_namespace)
+      jobset:
+        install: true
+      cert_manager:
+        install: true
