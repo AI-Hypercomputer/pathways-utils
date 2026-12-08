@@ -7,6 +7,8 @@ import logging
 import re
 import sys
 from typing import Any
+import urllib.parse
+
 from absl import flags
 
 _logger = logging.getLogger(__name__)
@@ -129,6 +131,44 @@ def validate_xla_flags(xla_flags: Iterable[str] | None) -> None:
       raise flags.ValidationError(
           f"XLA flag '{flag}' must start with '--xla_'."
       )
+
+
+def validate_metrics_options(
+    metrics_regex: str | None, metrics_endpoint: str | None
+) -> None:
+  """Validates the options for exporting Pathways metrics from the proxy.
+
+  Args:
+    metrics_regex: RE2 regular expression that selects the metrics to export,
+      or None to not export metrics.
+    metrics_endpoint: Optional OTLP endpoint of the collector to export the
+      metrics to.
+
+  Raises:
+    ValueError: If `metrics_regex` is empty, `metrics_endpoint` is given
+      without `metrics_regex`, or `metrics_endpoint` is not an `http://` or
+      `https://` URL with a host and without whitespace or control characters.
+  """
+  if metrics_regex is None:
+    if metrics_endpoint is not None:
+      raise ValueError("metrics_endpoint requires metrics_regex to be set.")
+    return
+  if not metrics_regex:
+    raise ValueError("metrics_regex must not be empty.")
+  if metrics_endpoint is None:
+    return
+  invalid_endpoint_error = ValueError(
+      "metrics_endpoint must be an http:// or https:// URL with a host and no"
+      f" whitespace or control characters (got {metrics_endpoint!r})."
+  )
+  if any(c.isspace() or not c.isprintable() for c in metrics_endpoint):
+    raise invalid_endpoint_error
+  try:
+    url = urllib.parse.urlsplit(metrics_endpoint)
+  except ValueError as e:
+    raise invalid_endpoint_error from e
+  if url.scheme.lower() not in ("http", "https") or not url.netloc:
+    raise invalid_endpoint_error
 
 
 def format_sidecar_versions(

@@ -1,10 +1,12 @@
 """Tests for the ISCPathways class.
 """
+import dataclasses
 import io
 import os
 import signal
 import subprocess
 import threading
+from typing import Any
 from unittest import mock
 
 from absl import flags
@@ -12,6 +14,7 @@ from absl.testing import absltest
 from absl.testing import parameterized
 from pathwaysutils.experimental.shared_pathways_service import isc_pathways
 from pathwaysutils.experimental.shared_pathways_service import validators
+import yaml
 
 
 class ISCPathwaysTest(parameterized.TestCase):
@@ -226,6 +229,152 @@ class ISCPathwaysTest(parameterized.TestCase):
     mock_deploy_gke_yaml.assert_called_once_with(mock.ANY, action="create")
     substituted_yaml = mock_deploy_gke_yaml.call_args[0][0]
     self.assertIn("- --sidecar_name=external", substituted_yaml)
+
+  def _deploy_and_get_proxy_container(
+      self, proxy_options: isc_pathways.ProxyOptions
+  ) -> dict[str, Any]:
+    """Deploys the proxy and returns the parsed proxy container spec."""
+    mock_deploy_gke_yaml = self.enter_context(
+        mock.patch.object(
+            isc_pathways.gke_utils, "deploy_gke_yaml", autospec=True
+        )
+    )
+    isc_pathways._deploy_pathways_proxy_server(
+        pathways_service="test-service:8080",
+        proxy_job_name="test-proxy",
+        expected_instances={"tpuv6e:2x2": 1},
+        gcs_scratch_location="test-bucket",
+        proxy_server_image="test-image:latest",
+        proxy_options=proxy_options,
+    )
+    mock_deploy_gke_yaml.assert_called_once_with(mock.ANY, action="create")
+    job = yaml.safe_load(mock_deploy_gke_yaml.call_args[0][0])
+    (container,) = job["spec"]["template"]["spec"]["containers"]
+    return container
+
+  def test_deploy_pathways_proxy_server_without_metrics(self):
+    container = self._deploy_and_get_proxy_container(
+        isc_pathways.ProxyOptions()
+    )
+
+    self.assertFalse(
+        any(arg.startswith("--metrics_regex") for arg in container["args"])
+    )
+    self.assertIsNone(container["env"])
+
+  def test_deploy_pathways_proxy_server_with_metrics(self):
+    container = self._deploy_and_get_proxy_container(
+        isc_pathways.ProxyOptions(
+            use_insecure_credentials=True,
+            metrics_regex='compilation|errors: "#x"',
+        )
+    )
+
+    self.assertEqual(
+        container["args"][-1], '--metrics_regex=compilation|errors: "#x"'
+    )
+    self.assertEqual(
+        container["env"],
+        [
+            {
+                "name": "IFRT_PROXY_USE_INSECURE_GRPC_CREDENTIALS",
+                "value": "true",
+            },
+            {"name": "OTEL_SERVICE_NAME", "value": "pathways-proxy"},
+            {
+                "name": "K8S_POD_NAME",
+                "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}},
+            },
+            {
+                "name": "K8S_POD_UID",
+                "valueFrom": {"fieldRef": {"fieldPath": "metadata.uid"}},
+            },
+            {
+                "name": "OTEL_RESOURCE_ATTRIBUTES",
+                "value": (
+                    "k8s.pod.name=$(K8S_POD_NAME),k8s.pod.uid=$(K8S_POD_UID)"
+                ),
+            },
+        ],
+    )
+
+  def test_deploy_pathways_proxy_server_with_metrics_endpoint(self):
+    container = self._deploy_and_get_proxy_container(
+        isc_pathways.ProxyOptions(
+            metrics_regex=".",
+            metrics_endpoint="http://my-collector.monitoring:4317",
+        )
+    )
+
+    self.assertEqual(container["args"][-1], "--metrics_regex=.")
+    self.assertEqual(
+        [var["name"] for var in container["env"]],
+        [
+            "OTEL_SERVICE_NAME",
+            "K8S_POD_NAME",
+            "K8S_POD_UID",
+            "OTEL_RESOURCE_ATTRIBUTES",
+            "OTEL_EXPORTER_OTLP_ENDPOINT",
+        ],
+    )
+    self.assertEqual(
+        container["env"][-1]["value"], "http://my-collector.monitoring:4317"
+    )
+
+  @parameterized.named_parameters(
+      ("carriage_return", "a\rb"),
+      ("line_separator", "a\u2028b"),
+      ("paragraph_separator", "a\u2029b"),
+      ("next_line", "a\x85b"),
+      ("document_boundary", "a\n---\nkind: Pod\n...\nb"),
+      ("crlf_document_boundary", "a\r\n---\r\nb"),
+      ("yaml_indicators", "a: b # c |- ${PROXY_JOB_NAME} $(X) 'e' \"f\" \\g"),
+  )
+  def test_deploy_pathways_proxy_server_with_metrics_regex_special_characters(
+      self, metrics_regex
+  ):
+    mock_deploy_gke_yaml = self.enter_context(
+        mock.patch.object(
+            isc_pathways.gke_utils, "deploy_gke_yaml", autospec=True
+        )
+    )
+    isc_pathways._deploy_pathways_proxy_server(
+        pathways_service="test-service:8080",
+        proxy_job_name="test-proxy",
+        expected_instances={"tpuv6e:2x2": 1},
+        gcs_scratch_location="test-bucket",
+        proxy_server_image="test-image:latest",
+        proxy_options=isc_pathways.ProxyOptions(metrics_regex=metrics_regex),
+    )
+    substituted_yaml = mock_deploy_gke_yaml.call_args[0][0]
+
+    # The value stays on one line and the manifest stays a single document.
+    (job,) = list(yaml.safe_load_all(substituted_yaml))
+    (container,) = job["spec"]["template"]["spec"]["containers"]
+    self.assertEqual(
+        container["args"][-1], f"--metrics_regex={metrics_regex}"
+    )
+    self.assertEqual(job["metadata"]["name"], "test-proxy")
+    self.assertNotIn("\r", substituted_yaml)
+    self.assertNotIn("\u2028", substituted_yaml)
+    self.assertNotIn("\u2029", substituted_yaml)
+    self.assertNotIn("\x85", substituted_yaml)
+    self.assertNotIn("\n---", substituted_yaml)
+
+  def test_proxy_options_validates_metrics_options(self):
+    with self.assertRaisesRegex(ValueError, "metrics_regex must not be empty"):
+      isc_pathways.ProxyOptions(metrics_regex="")
+    with self.assertRaisesRegex(
+        ValueError, "metrics_endpoint requires metrics_regex"
+    ):
+      isc_pathways.ProxyOptions(metrics_endpoint="http://collector:4317")
+    with self.assertRaisesRegex(
+        ValueError, "metrics_endpoint must be an http:// or https:// URL"
+    ):
+      dataclasses.replace(
+          isc_pathways.ProxyOptions(metrics_regex="."),
+          metrics_endpoint="http://collector:4317\r\n---",
+      )
 
   def test_proxy_options_from_list(self):
     """Tests ProxyOptions.from_list with varied input formats."""
@@ -894,6 +1043,78 @@ class ISCPathwaysTest(parameterized.TestCase):
     mock_isc_pathways.assert_called_once()
     _, kwargs = mock_isc_pathways.call_args
     self.assertTrue(kwargs["collect_service_metrics"])
+
+  def test_connect_passes_metrics_options(self):
+    """Tests that connect passes the metrics options in the proxy options."""
+    self.enter_context(mock.patch.dict(os.environ, {"USER": "testuser"}))
+    self.enter_context(
+        mock.patch.object(
+            isc_pathways.gke_utils, "fetch_cluster_credentials", autospec=True
+        )
+    )
+    mock_get_images = self.enter_context(
+        mock.patch.object(
+            isc_pathways.gke_utils, "get_pathways_service_images", autospec=True
+        )
+    )
+    mock_get_images.return_value = (
+        "us-docker.pkg.dev/cloud-tpu-v2-images/cloud-pathways/server:latest",
+        None,
+    )
+    mock_isc_pathways = self.enter_context(
+        mock.patch.object(isc_pathways, "_ISCPathways", autospec=True)
+    )
+    self.enter_context(mock.patch("threading.Thread", autospec=True))
+    mock_manager_instance = (
+        mock_isc_pathways.return_value.__enter__.return_value
+    )
+    mock_manager_instance.proxy_pod_name = "test-pod-123"
+    mock_manager_instance.expected_tpu_instances = {"tpuv6e:2x2": 1}
+
+    with isc_pathways.connect(
+        cluster="test-cluster",
+        project="test-project",
+        region="test-region",
+        gcs_bucket="test-bucket",
+        pathways_service="test-service-pathways-head:1234",
+        expected_tpu_instances={"tpuv6e:2x2": 1},
+        proxy_options=["sidecar:true"],
+        metrics_regex=".",
+        metrics_endpoint="http://my-collector.monitoring:4317",
+    ):
+      pass
+
+    self.assertEqual(
+        mock_isc_pathways.call_args.kwargs["proxy_options"],
+        isc_pathways.ProxyOptions(
+            sidecar=True,
+            metrics_regex=".",
+            metrics_endpoint="http://my-collector.monitoring:4317",
+        ),
+    )
+
+  def test_connect_with_invalid_metrics_options_raises_error(self):
+    """Tests that connect validates the metrics options before deploying."""
+    mock_fetch_creds = self.enter_context(
+        mock.patch.object(
+            isc_pathways.gke_utils, "fetch_cluster_credentials", autospec=True
+        )
+    )
+
+    with self.assertRaisesRegex(
+        ValueError, "metrics_endpoint requires metrics_regex"
+    ):
+      with isc_pathways.connect(
+          cluster="test-cluster",
+          project="test-project",
+          region="test-region",
+          gcs_bucket="test-bucket",
+          pathways_service="test-service:1234",
+          expected_tpu_instances={"tpuv6e:2x2": 1},
+          metrics_endpoint="http://my-collector.monitoring:4317",
+      ):
+        self.fail("ISCPathways context should not be entered.")
+    mock_fetch_creds.assert_not_called()
 
   def test_connect_with_sidecar_validation_success(self):
     self.enter_context(mock.patch.dict(os.environ, {"USER": "testuser"}))

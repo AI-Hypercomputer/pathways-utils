@@ -261,6 +261,104 @@ class ValidatorsTest(parameterized.TestCase):
     with self.assertRaisesRegex(flags.ValidationError, expected_regex):
       validators.validate_xla_flags(xla_flags)
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="disabled", metrics_regex=None, metrics_endpoint=None
+      ),
+      dict(
+          testcase_name="regex_only", metrics_regex=".", metrics_endpoint=None
+      ),
+      dict(
+          testcase_name="http_endpoint",
+          metrics_regex="compilation|errors",
+          metrics_endpoint="http://my-collector.monitoring:4317",
+      ),
+      dict(
+          testcase_name="https_endpoint",
+          metrics_regex=".",
+          metrics_endpoint="HTTPS://my-collector.monitoring:4317",
+      ),
+  )
+  def test_validate_metrics_options_success(
+      self, metrics_regex, metrics_endpoint
+  ):
+    validators.validate_metrics_options(metrics_regex, metrics_endpoint)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="endpoint_without_scheme",
+          metrics_regex=".",
+          metrics_endpoint="my-collector.monitoring:4317",
+      ),
+      dict(
+          testcase_name="endpoint_with_other_scheme",
+          metrics_regex=".",
+          metrics_endpoint="grpc://my-collector.monitoring:4317",
+      ),
+      dict(
+          testcase_name="endpoint_without_host",
+          metrics_regex=".",
+          metrics_endpoint="http://",
+      ),
+      dict(
+          testcase_name="endpoint_with_space",
+          metrics_regex=".",
+          metrics_endpoint="http://my-collector monitoring:4317",
+      ),
+      dict(
+          testcase_name="endpoint_with_newline",
+          metrics_regex=".",
+          metrics_endpoint="http://my-collector.monitoring:4317\n- x",
+      ),
+      dict(
+          testcase_name="endpoint_with_carriage_return",
+          metrics_regex=".",
+          metrics_endpoint="http://my-collector.monitoring:4317\r",
+      ),
+      dict(
+          testcase_name="endpoint_with_line_separator",
+          metrics_regex=".",
+          metrics_endpoint="http://my-collector.monitoring:4317\u2028",
+      ),
+      dict(
+          testcase_name="endpoint_with_control_character",
+          metrics_regex=".",
+          metrics_endpoint="http://my-collector.monitoring:4317\x85",
+      ),
+      dict(
+          testcase_name="endpoint_with_invalid_ipv6_host",
+          metrics_regex=".",
+          metrics_endpoint="http://[::1:4317",
+      ),
+  )
+  def test_validate_metrics_options_invalid_endpoint(
+      self, metrics_regex, metrics_endpoint
+  ):
+    with self.assertRaisesRegex(
+        ValueError, "metrics_endpoint must be an http:// or https:// URL"
+    ):
+      validators.validate_metrics_options(metrics_regex, metrics_endpoint)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="empty_regex",
+          metrics_regex="",
+          metrics_endpoint=None,
+          expected_regex="metrics_regex must not be empty.",
+      ),
+      dict(
+          testcase_name="endpoint_without_regex",
+          metrics_regex=None,
+          metrics_endpoint="http://my-collector.monitoring:4317",
+          expected_regex="metrics_endpoint requires metrics_regex to be set.",
+      ),
+  )
+  def test_validate_metrics_options_failure(
+      self, metrics_regex, metrics_endpoint, expected_regex
+  ):
+    with self.assertRaisesRegex(ValueError, expected_regex):
+      validators.validate_metrics_options(metrics_regex, metrics_endpoint)
+
   def test_validate_sidecar_image_versions_success(self):
     mock_sys_info = mock.Mock()
     mock_sys_info.major = 3

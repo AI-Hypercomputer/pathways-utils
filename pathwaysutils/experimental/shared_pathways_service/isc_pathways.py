@@ -5,6 +5,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 import contextlib
 import dataclasses
 import gc
+import json
 import logging
 import os
 import random
@@ -61,10 +62,21 @@ class ProxyOptions:
       proxy server.
     xla_flags: A list of XLA flags to pass to the proxy server.
     sidecar: Whether to use the worker sidecar or not.
+    metrics_regex: RE2 regular expression that selects the Pathways metrics
+      that the proxy server exports, or None to not export metrics.
+    metrics_endpoint: Optional OTLP endpoint of the collector that the proxy
+      server exports the metrics to.
   """
   use_insecure_credentials: bool = False
   xla_flags: list[str] = dataclasses.field(default_factory=list)
   sidecar: bool = False
+  metrics_regex: str | None = None
+  metrics_endpoint: str | None = None
+
+  def __post_init__(self):
+    validators.validate_metrics_options(
+        self.metrics_regex, self.metrics_endpoint
+    )
 
   @classmethod
   def from_list(cls, options: Iterable[str] | None) -> "ProxyOptions":
@@ -100,6 +112,55 @@ class ProxyOptions:
         xla_flags=xla_flags,
         sidecar=use_sidecar,
     )
+
+
+def _yaml_quote(value: str) -> str:
+  """Returns `value` as a double-quoted YAML scalar on a single line.
+
+  JSON strings are valid YAML double-quoted scalars. With `ensure_ascii`,
+  `json.dumps` escapes all control and non-ASCII characters (e.g., carriage
+  returns or line separators), so the value can't break the line or the
+  document structure.
+
+  Args:
+    value: The string to quote.
+  """
+  return json.dumps(value, ensure_ascii=True)
+
+
+def _metrics_env_str(metrics_endpoint: str | None) -> str:
+  """Returns the proxy container env entries for exporting metrics.
+
+  Mirrors `PathwaysJobSet.with_metrics`: identifies the metrics source through
+  `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES`, and optionally sets the
+  collector endpoint through `OTEL_EXPORTER_OTLP_ENDPOINT`.
+
+  Args:
+    metrics_endpoint: Optional OTLP endpoint of the collector.
+  """
+  # Kubernetes expands $(K8S_POD_NAME) and $(K8S_POD_UID) only in the variables
+  # after them, so OTEL_RESOURCE_ATTRIBUTES comes after them.
+  env_str = (
+      "        - name: OTEL_SERVICE_NAME\n"
+      "          value: pathways-proxy\n"
+      "        - name: K8S_POD_NAME\n"
+      "          valueFrom:\n"
+      "            fieldRef:\n"
+      "              fieldPath: metadata.name\n"
+      "        - name: K8S_POD_UID\n"
+      "          valueFrom:\n"
+      "            fieldRef:\n"
+      "              fieldPath: metadata.uid\n"
+      "        - name: OTEL_RESOURCE_ATTRIBUTES\n"
+      "          value:"
+      ' "k8s.pod.name=$(K8S_POD_NAME),k8s.pod.uid=$(K8S_POD_UID)"\n'
+  )
+  if metrics_endpoint is not None:
+    env_str += (
+        "        - name: OTEL_EXPORTER_OTLP_ENDPOINT\n"
+        f"          value: {_yaml_quote(metrics_endpoint)}\n"
+    )
+  return env_str
 
 
 def _deploy_pathways_proxy_server(
@@ -157,6 +218,12 @@ def _deploy_pathways_proxy_server(
 
   if proxy_options.sidecar:
     proxy_args_str += "\n        - --sidecar_name=external"
+
+  if proxy_options.metrics_regex is not None:
+    proxy_args_str += "\n        - " + _yaml_quote(
+        f"--metrics_regex={proxy_options.metrics_regex}"
+    )
+    proxy_env_str += _metrics_env_str(proxy_options.metrics_endpoint)
 
   escaped_proxy_server_image = (
       proxy_server_image.replace("\\", "\\\\")
@@ -635,6 +702,8 @@ def connect(
     proxy_options: Sequence[str] | None = None,
     collect_service_metrics: bool = False,
     proxy_ready_timeout: int = gke_utils.DEFAULT_POD_READY_TIMEOUT_S,
+    metrics_regex: str | None = None,
+    metrics_endpoint: str | None = None,
 ) -> Iterator["_ISCPathways"]:
   """Connects to a Pathways server if the cluster exists. If not, creates it.
 
@@ -659,6 +728,20 @@ def connect(
     proxy_ready_timeout: The maximum time in seconds to wait for the proxy pod
       to become ready. This includes the time the cluster autoscaler needs to
       add a node when no existing node has room for the proxy pod.
+    metrics_regex: If set, the proxy exports the Pathways metrics whose public
+      names (e.g., `pathways_pipe_message_latency_milliseconds`) contain a
+      match of this RE2 regular expression (e.g.,
+      `"compilation|chip_seconds|errors"`, or `"."` for all of them) over
+      OTLP/gRPC, like `PathwaysJobSet.with_metrics`. By default, it pushes them
+      to the Google-Built OpenTelemetry Collector at
+      `http://opentelemetry-collector.opentelemetry.svc.cluster.local:4317`,
+      which writes them to Cloud Monitoring. Also sets `OTEL_SERVICE_NAME` and
+      `OTEL_RESOURCE_ATTRIBUTES` on the proxy to identify where the metrics
+      come from. Requires Pathways images built on or after 2026-12-04.
+    metrics_endpoint: Optional OTLP endpoint of another collector, an
+      `http://` or `https://` URL (e.g.,
+      `"http://my-collector.monitoring:4317"`). Sets
+      `OTEL_EXPORTER_OTLP_ENDPOINT` on the proxy. Requires `metrics_regex`.
 
   Yields:
     The Pathways manager.
@@ -675,6 +758,7 @@ def connect(
   validators.validate_pathways_service(pathways_service)
   validators.validate_tpu_instances(expected_tpu_instances)
   validators.validate_proxy_options(proxy_options)
+  validators.validate_metrics_options(metrics_regex, metrics_endpoint)
   gke_utils.ensure_cluster_credentials(
       cluster=cluster, project=project, location=region
   )
@@ -698,7 +782,11 @@ def connect(
     )
   proxy_server_image = compatible_proxy_image
 
-  proxy_options_obj = ProxyOptions.from_list(proxy_options)
+  proxy_options_obj = dataclasses.replace(
+      ProxyOptions.from_list(proxy_options),
+      metrics_regex=metrics_regex,
+      metrics_endpoint=metrics_endpoint,
+  )
   if sidecar_image:
     jobset_name = gke_utils.extract_jobset_name(pathways_service)
     _, sidecar_versions = gke_utils.get_sidecar_versions(
