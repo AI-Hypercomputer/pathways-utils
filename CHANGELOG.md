@@ -23,6 +23,25 @@ To release a new version (e.g. from `1.0.0` -> `2.0.0`):
 
 ## [Unreleased]
 
+## [0.1.15] - 2026-12-09
+## What's Changed
+* Remove unused imports and dependencies in elastic module. by @copybara-service[bot] in https://github.com/AI-Hypercomputer/pathways-utils/pull/389
+* Update mock Pathways server image URI in isc_pathways_test to cloud-pathways. by @copybara-service[bot] in https://github.com/AI-Hypercomputer/pathways-utils/pull/387
+* Enable external sidecar flag on Pathways proxy when adding sidecars. by @copybara-service[bot] in https://github.com/AI-Hypercomputer/pathways-utils/pull/388
+* Accept local paths as profiling trace locations. by @copybara-service[bot] in https://github.com/AI-Hypercomputer/pathways-utils/pull/397
+* Fix JAX nightly CI dependency installation by @lukebaumann in https://github.com/AI-Hypercomputer/pathways-utils/pull/396
+* Remove unused orbax-checkpoint dependency by @lukebaumann in https://github.com/AI-Hypercomputer/pathways-utils/pull/394
+* Add JAX 0.12.1 to test matrix by @lukebaumann in https://github.com/AI-Hypercomputer/pathways-utils/pull/395
+* Exclude Python 3.11 from JAX nightly test matrix by @lukebaumann in https://github.com/AI-Hypercomputer/pathways-utils/pull/400
+* Emit DeprecationWarning for max_retries in elastic.Manager.elastic_retry by @copybara-service[bot] in https://github.com/AI-Hypercomputer/pathways-utils/pull/401
+* Add public session accessors to isc_pathways.connect() by @copybara-service[bot] in https://github.com/AI-Hypercomputer/pathways-utils/pull/399
+* Retry Shared Pathways Service metrics after transient write failures by @copybara-service[bot] in https://github.com/AI-Hypercomputer/pathways-utils/pull/403
+* Add `MetricsCollector.close()` to stop the Shared Pathways Service metrics flusher by @copybara-service[bot] in https://github.com/AI-Hypercomputer/pathways-utils/pull/404
+* Reset Shared Pathways Service usage metrics when a session ends by @copybara-service[bot] in https://github.com/AI-Hypercomputer/pathways-utils/pull/405
+* Add PathwaysJobSet.with_metrics() to export Pathways metrics. by @copybara-service[bot] in https://github.com/AI-Hypercomputer/pathways-utils/pull/406
+* Add --annotations flag to deploy_pathways_service by @copybara-service[bot] in https://github.com/AI-Hypercomputer/pathways-utils/pull/407
+* Cache static shard_map scalar psum health probes and prefetch one shard per slice. by @copybara-service[bot] in https://github.com/AI-Hypercomputer/pathways-utils/pull/412
+
 ## [0.1.14] - 2026-11-06
 ## What's Changed
 * Add `PathwaysJobSet.add_external_sidecar` and wrap it in `add_colocated_python`. by @copybara-service[bot] in https://github.com/AI-Hypercomputer/pathways-utils/pull/354
