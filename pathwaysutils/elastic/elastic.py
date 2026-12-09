@@ -20,18 +20,22 @@ events. It also provides a utility for waiting for slices to become active.
 
 from abc import ABC, abstractmethod
 import collections
-from collections.abc import Mapping, Sequence, Set
+from collections.abc import Callable, Mapping, Sequence, Set
 import logging
 import time
 
 import jax
+import jax.numpy as jnp
 import numpy as np
+from pathwaysutils import lru_cache
 from pathwaysutils.debug import timing
 
 
 _logger = logging.getLogger(__name__)
 
 _SIMPLE_EXECUTION_TEST_VALUE = 100
+_PROBE_INPUT = np.int32(_SIMPLE_EXECUTION_TEST_VALUE - 1)
+_SLICE_HEALTH_AXIS = "_pathways_slice_health_axis"
 _ELASTIC_DOWN_ERROR_TYPES = frozenset([
     "DATA_LOSS",
 ])
@@ -40,6 +44,29 @@ _ELASTIC_DOWN_ADDITIONAL_ERROR_TYPES = frozenset([
     "NOT_FOUND",
     "INTERNAL",
 ])
+
+
+def _slice_health_psum(x: jax.Array) -> jax.Array:
+  """Adds 1 per device and reduces across the slice to force live compute."""
+  return jax.lax.psum(x + jnp.int32(1), _SLICE_HEALTH_AXIS)
+
+
+@lru_cache.lru_cache()
+def _build_slice_probe(
+    devices: tuple[jax.Device, ...],
+) -> Callable[..., jax.Array]:
+  """Builds and caches a scalar psum probe for a slice device tuple."""
+  mesh = jax.sharding.Mesh(np.array(devices), (_SLICE_HEALTH_AXIS,))
+  replicated = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+  mapped = jax.shard_map(
+      _slice_health_psum,
+      mesh=mesh,
+      in_specs=jax.sharding.PartitionSpec(),
+      out_specs=jax.sharding.PartitionSpec(),
+      # Required for JAX 0.10.x before jax_auto_pcast defaulted to True.
+      check_vma=False,
+  )
+  return jax.jit(mapped, in_shardings=replicated, out_shardings=replicated)
 
 
 class SliceHealthChecker(ABC):
@@ -67,62 +94,69 @@ class SliceHealthChecker(ABC):
 
 
 class DefaultSliceHealthChecker(SliceHealthChecker):
-  """Default implementation that checks each slice individually.
+  """Default implementation that checks each slice with a cached psum probe.
 
-  It executes a simple computation on each slice independently to verify
-  that the devices are active and responsive.
-
-  The computation involves creating a zero array of the same size as the
-  number of devices in the slice, adding (_SIMPLE_EXECUTION_TEST_VALUE - 1)
-  to it, and then running a pmap to add 1 to each element. This verifies
-  that the devices are active and can perform computations.
+  It dispatches a cached static `shard_map` scalar sum (`x + 1` followed by
+  `psum` across all devices in each slice) asynchronously per slice and
+  prefetches one replicated scalar shard per slice before reading values.
   """
-
-  def _plus_one(self, x: jax.Array) -> jax.Array:
-    return x + 1
 
   def _simple_execution(self, devices: Sequence[jax.Device]) -> jax.Array:
     if not devices:
       raise ValueError("No devices")
 
-    test_input = np.zeros(len(devices), dtype=float) + (
-        _SIMPLE_EXECUTION_TEST_VALUE - 1
-    )
+    # Clear any caller-thread mesh context so shard_map does not raise if a user
+    # mesh is active on the calling thread.
+    with jax.set_mesh(None):
+      return _build_slice_probe(tuple(devices))(_PROBE_INPUT)
 
-    return jax.pmap(self._plus_one, devices=devices)(test_input)
+  def _is_slice_down_error(
+      self, stage: str, slice_index: int, error: jax.errors.JaxRuntimeError
+  ) -> bool:
+    _logger.debug(
+        "Caught JaxRuntimeError in %s for slice_index=%s: %s",
+        stage,
+        slice_index,
+        error,
+    )
+    return is_error_due_to_slice_down(error, log_traceback=False)
 
   def dispatch(self) -> None:
-    self.results = {
-        slice_index: self._simple_execution(devices)
-        for slice_index, devices in self.slice_to_devices.items()
-    }
+    self.results = {}
+    for slice_index, devices in self.slice_to_devices.items():
+      try:
+        self.results[slice_index] = self._simple_execution(devices)
+      except jax.errors.JaxRuntimeError as error:
+        if not self._is_slice_down_error("dispatch", slice_index, error):
+          raise
 
   def validate(self) -> Set[int]:
-    active_slice_indices = set()
+    scalars = []
     for slice_index, x in self.results.items():
+      scalar = x.addressable_data(0)
+      scalar.copy_to_host_async()
+      scalars.append((slice_index, scalar))
+
+    active_slice_indices = set()
+    for slice_index, scalar in scalars:
       expected = (
-          np.zeros(len(self.slice_to_devices[slice_index]), dtype=float)
-          + _SIMPLE_EXECUTION_TEST_VALUE
+          len(self.slice_to_devices[slice_index]) * _SIMPLE_EXECUTION_TEST_VALUE
       )
       try:
-        jax.block_until_ready(x)
-        if np.allclose(x, expected):
+        actual = int(scalar)
+        if actual == expected:
           active_slice_indices.add(slice_index)
         else:
           msg = (
               f"Error with _simple_execution for slice_index={slice_index}. "
-              f"Expected: {expected!r}, Actual: {x!r}"
+              f"Expected: {expected!r}, Actual: {actual!r}"
           )
-          _logger.error(msg)
+          _logger.error("%s", msg)
           raise ValueError(msg)
       except jax.errors.JaxRuntimeError as error:
-        _logger.debug(
-            "Caught JaxRuntimeError for slice_index=%s: %s", slice_index, error
-        )
-        if not is_error_due_to_slice_down(error, log_traceback=False):
+        if not self._is_slice_down_error("validate", slice_index, error):
           raise
     return frozenset(active_slice_indices)
-
 
 
 def get_slice_to_devices(
