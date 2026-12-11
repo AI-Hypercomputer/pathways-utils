@@ -496,6 +496,98 @@ class MetricsCollectorTest(absltest.TestCase):
     self.assertEmpty(collector._buffer)
     self.assertLessEqual(mock_client.create_time_series.call_count, 1)
 
+  @mock.patch(
+      "pathwaysutils.experimental.shared_pathways_service.metrics_collector.monitoring_v3.MetricServiceClient"
+  )
+  def test_concurrent_close_waits_for_drain(self, mock_client_class):
+    collector, _ = self._create_collector_without_flusher(mock_client_class)
+    collector.record_capacity_in_use(8)
+    entered_shutdown = threading.Event()
+    release_shutdown = threading.Event()
+    second_close_done = threading.Event()
+
+    def blocking_shutdown():
+      entered_shutdown.set()
+      release_shutdown.wait(timeout=5)
+      collector._buffer.clear()
+
+    with mock.patch.object(
+        collector, "_shutdown", side_effect=blocking_shutdown
+    ):
+      first = threading.Thread(target=collector.close)
+      second = threading.Thread(
+          target=lambda: (collector.close(), second_close_done.set())
+      )
+      first.start()
+      self.assertTrue(entered_shutdown.wait(timeout=5))
+      second.start()
+      self.assertFalse(second_close_done.wait(timeout=0.05))
+      release_shutdown.set()
+      first.join(timeout=5)
+      second.join(timeout=5)
+
+    self.assertTrue(second_close_done.is_set())
+    self.assertEmpty(collector._buffer)
+
+  @mock.patch(
+      "pathwaysutils.experimental.shared_pathways_service.metrics_collector.monitoring_v3.MetricServiceClient"
+  )
+  def test_flush_preserves_other_metrics_on_unexpected_error(
+      self, mock_client_class
+  ):
+    collector, mock_client = self._create_collector_without_flusher(
+        mock_client_class
+    )
+    mock_client.create_time_series.side_effect = RuntimeError("boom")
+    collector.record_capacity_in_use(16)
+    collector.record_active_user(True)
+
+    with self.assertRaisesRegex(RuntimeError, "boom"):
+      collector.flush()
+
+    self.assertEqual(
+        [point.value for point in collector._buffer["num_active_users"]], [1]
+    )
+    self.assertNotIn("num_active_users", collector._last_sent_time)
+
+  @mock.patch(
+      "pathwaysutils.experimental.shared_pathways_service.metrics_collector.monitoring_v3.MetricServiceClient"
+  )
+  def test_drain_waits_for_shortest_remaining_window(self, mock_client_class):
+    collector, _ = self._create_collector_without_flusher(mock_client_class)
+    collector.record_capacity_in_use(16)
+    collector.record_active_user(True)
+    collector._last_sent_time["capacity_in_use"] = 10.0
+    collector._last_sent_time["num_active_users"] = 20.0
+    current_time = [20.0]
+    sleeps = []
+
+    def mock_sleep_func(seconds):
+      sleeps.append(seconds)
+      current_time[0] += seconds
+
+    with mock.patch("time.sleep", side_effect=mock_sleep_func):
+      with mock.patch("time.time", side_effect=lambda: current_time[0]):
+        collector._shutdown()
+
+    self.assertEqual(sleeps, [0.5, 10.0])
+
+  @mock.patch(
+      "pathwaysutils.experimental.shared_pathways_service.metrics_collector.monitoring_v3.MetricServiceClient"
+  )
+  def test_drain_does_not_sleep_for_never_sent_metric(self, mock_client_class):
+    collector, mock_client = self._create_collector_without_flusher(
+        mock_client_class
+    )
+    collector.record_capacity_in_use(16)
+
+    with mock.patch("time.sleep") as mock_sleep:
+      with mock.patch("time.time", return_value=2.0):
+        collector._shutdown()
+
+    mock_sleep.assert_not_called()
+    mock_client.create_time_series.assert_called_once()
+
 
 if __name__ == "__main__":
   absltest.main()
