@@ -241,6 +241,13 @@ def wait_for_slices(
   if slice_count is None:
     _logger.debug("slice_count is None. Using len(slice_to_devices).")
     slice_count = len(slice_to_devices)
+  if slice_count < 0:
+    raise ValueError(f"slice_count must be non-negative, got {slice_count}")
+  if slice_count > len(slice_to_devices):
+    raise ValueError(
+        f"slice_count ({slice_count}) cannot exceed total slice count"
+        f" ({len(slice_to_devices)})"
+    )
 
   _logger.info(
       "Waiting for %s slices. Poll interval: %s, Timeout: %s",
