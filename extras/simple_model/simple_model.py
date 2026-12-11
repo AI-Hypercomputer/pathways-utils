@@ -29,6 +29,11 @@ _TOPOLOGY = flags.DEFINE_string(
 _DEVICES_PER_SLICE = flags.DEFINE_integer(
     "devices_per_slice", 0, "Devices per slice (inferred from topology if set)."
 )
+_NUM_SLICES_PER_REPLICA = flags.DEFINE_integer(
+    "num_slices_per_replica",
+    1,
+    "Number of whole slices grouped into each data-parallel replica.",
+)
 _TOTAL_STEPS = flags.DEFINE_integer("total_steps", 20, "Total steps.")
 _LEARNING_RATE = flags.DEFINE_float("learning_rate", 0.0005, "Learning rate.")
 _SNAPSHOT_INTERVAL = flags.DEFINE_integer(
@@ -65,6 +70,7 @@ def main(argv: Sequence[str]) -> None:
       snapshot_interval=_SNAPSHOT_INTERVAL.value,
       checkpoint_interval=_CHECKPOINT_INTERVAL.value,
       checkpoint_dir=_CHECKPOINT_DIR.value or None,
+      num_slices_per_replica=_NUM_SLICES_PER_REPLICA.value,
   )
 
   try:
