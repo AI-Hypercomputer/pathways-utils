@@ -125,6 +125,10 @@ Alternatively, in your script,
     - Proxy server image
     - Proxy options
     - Whether to collect SPS usage metrics
+    - (Optional) `metrics_regex` to export the Pathways metrics of your proxy
+      whose names match this RE2 regular expression (e.g., `"."` for all of
+      them) to the OpenTelemetry collector in the cluster, and
+      `metrics_endpoint` to use another OTLP collector
 <a name="ml-code"></a>
 3. Write your ML code under this context manager (the `with` block) to run your JAX code on the underlying TPUs.
 
