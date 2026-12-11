@@ -30,6 +30,12 @@ python3 -m pathwaysutils.experimental.shared_pathways_service.deploy_pathways_se
 
 Note, `server_image` is the Pathways server image, e.g, `us-docker.pkg.dev/cloud-tpu-v2-images/cloud-pathways/server:<tag>`.
 
+The Pathways head (resource manager) pod is scheduled on the `cpu-np` node pool
+by default. If your cluster's CPU node pool has a different name or is tainted,
+pass `--head_node_selector` and `--head_tolerations`, e.g.
+`--head_node_selector=cloud.google.com/gke-nodepool=cpu-user-pool --head_tolerations=cpu-user-pool=true:NoSchedule`.
+Workers mount the host's `/tmp` by default; to override, pass `--worker_tmp_host_path=/tmp/workspace`.
+
 ### 3. Verify that the pods created in [Step#2](#2-deploy-the-pathways-head-pod) are running
 
 Verify that the Shared Pathways Service components are started, specifically the Pathways resource manager (RM) and

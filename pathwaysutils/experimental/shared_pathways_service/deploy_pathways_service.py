@@ -5,6 +5,7 @@ import dataclasses
 import datetime
 import logging
 import math
+import posixpath
 import re
 from typing import Any
 from absl import app
@@ -70,6 +71,30 @@ _ANNOTATIONS = flags.DEFINE_multi_string(
     " to set multiple annotations. The value may contain '=' and ','. For"
     " example: --annotations=example.com/owner=team-a",
 )
+_DEFAULT_WORKER_TMP_HOST_PATH = "/tmp"
+_TAINT_EFFECTS = frozenset({"NoSchedule", "PreferNoSchedule", "NoExecute"})
+_HEAD_NODE_SELECTOR = flags.DEFINE_list(
+    "head_node_selector",
+    [],
+    "Comma-separated 'key=value' node labels for the Pathways head (resource"
+    " manager) pod (e.g. 'cloud.google.com/gke-nodepool=cpu-user-pool')."
+    " Replaces the default selector, which is the 'cpu-np' node pool.",
+)
+_HEAD_TOLERATIONS = flags.DEFINE_list(
+    "head_tolerations",
+    [],
+    "Comma-separated tolerations for the Pathways head pod, each in the form"
+    " 'key[=value]:Effect' (e.g. 'cpu-user-pool=true:NoSchedule'). Use this"
+    " when the nodes that --head_node_selector selects are tainted.",
+)
+_WORKER_TMP_HOST_PATH = flags.DEFINE_string(
+    "worker_tmp_host_path",
+    _DEFAULT_WORKER_TMP_HOST_PATH,
+    "Host path backing the workers' 'shared-tmp' volume (mounted at /tmp in"
+    " the containers). Use this when the cluster restricts hostPath volumes,"
+    " e.g. '/tmp/workspace'.",
+)
+_SHARED_TMP_VOLUME_NAME = "shared-tmp"
 # Kubernetes annotation keys are qualified names: an optional DNS subdomain
 # prefix followed by '/' and a name of at most 63 characters.
 _ANNOTATION_KEY_NAME_RE = re.compile(
@@ -193,6 +218,84 @@ def calculate_vms_per_slice(topology: str, chips_per_vm: int) -> int:
     ) from e
 
 
+def parse_toleration(spec: str) -> client.V1Toleration:
+  """Parses a 'key[=value]:Effect' string into a V1Toleration."""
+  key_value, sep, effect = spec.strip().rpartition(":")
+  if not sep or not key_value or not effect:
+    raise ValueError(
+        f"Invalid toleration {spec!r}. Expected 'key[=value]:Effect'."
+    )
+  key, has_value, value = key_value.partition("=")
+  if not key:
+    raise ValueError(f"Invalid toleration {spec!r}: empty key.")
+  if effect not in _TAINT_EFFECTS:
+    raise ValueError(
+        f"Invalid toleration {spec!r}: effect must be one of"
+        f" {sorted(_TAINT_EFFECTS)}."
+    )
+  if has_value:
+    return client.V1Toleration(
+        key=key, operator="Equal", value=value, effect=effect
+    )
+  return client.V1Toleration(key=key, operator="Exists", effect=effect)
+
+
+def parse_node_selector(specs: Sequence[str]) -> dict[str, str]:
+  """Parses 'key=value' strings into a node selector."""
+  node_selector = {}
+  for spec in specs:
+    key, sep, value = spec.strip().partition("=")
+    if not sep or not key:
+      raise ValueError(f"Invalid node selector {spec!r}. Expected 'key=value'.")
+    node_selector[key] = value
+  return node_selector
+
+
+def build_head_pod_spec_kwargs(
+    head_node_selector: Sequence[str], head_tolerations: Sequence[str]
+) -> dict[str, Any] | None:
+  """Returns head pod spec overrides, or None to keep the defaults.
+
+  Args:
+    head_node_selector: 'key=value' node labels. Empty keeps PathwaysJobSet's
+      default selector, the 'cpu-np' node pool.
+    head_tolerations: 'key[=value]:Effect' tolerations.
+  """
+  kwargs = {}
+  if head_node_selector:
+    kwargs["node_selector"] = parse_node_selector(head_node_selector)
+  if head_tolerations:
+    kwargs["tolerations"] = [parse_toleration(t) for t in head_tolerations]
+  return kwargs or None
+
+
+def build_worker_pod_spec_kwargs(
+    worker_tmp_host_path: str,
+) -> dict[str, Any] | None:
+  """Returns worker pod spec overrides, or None to keep the defaults."""
+  if not worker_tmp_host_path:
+    return None
+  if not posixpath.isabs(worker_tmp_host_path):
+    raise ValueError(
+        f"worker_tmp_host_path must be absolute, got {worker_tmp_host_path!r}."
+    )
+  worker_tmp_host_path = posixpath.normpath(worker_tmp_host_path)
+  if worker_tmp_host_path == _DEFAULT_WORKER_TMP_HOST_PATH:
+    return None
+  # PathwaysJobSet merges volumes by name, so this replaces the default
+  # 'shared-tmp' hostPath volume while keeping its /tmp mount.
+  return {
+      "volumes": [
+          client.V1Volume(
+              name=_SHARED_TMP_VOLUME_NAME,
+              host_path=client.V1HostPathVolumeSource(
+                  path=worker_tmp_host_path, type="DirectoryOrCreate"
+              ),
+          )
+      ]
+  }
+
+
 def deploy_jobset(jobset_yaml: dict[str, Any]) -> None:
   """Deploys the JobSet to the current Kubernetes cluster."""
   try:
@@ -283,6 +386,9 @@ def run_deployment(
     deploy_func: Callable[[dict[str, Any]], None] = deploy_jobset,
     max_restarts: int = 30,
     annotations: Mapping[str, str] | None = None,
+    head_node_selector: Sequence[str] = (),
+    head_tolerations: Sequence[str] = (),
+    worker_tmp_host_path: str = _DEFAULT_WORKER_TMP_HOST_PATH,
 ) -> None:
   """Executes the deployment logic."""
   annotations = dict(annotations) if annotations else {}
@@ -305,6 +411,10 @@ def run_deployment(
           server_image or jobset.DEFAULT_PATHWAYS_RM_AND_WORKER_IMAGE
       ),
       annotations=annotations,
+      head_pod_spec_kwargs=build_head_pod_spec_kwargs(
+          head_node_selector, head_tolerations
+      ),
+      worker_pod_spec_kwargs=build_worker_pod_spec_kwargs(worker_tmp_host_path),
   )
 
   if sidecar_image:
@@ -384,6 +494,9 @@ def main(argv: Sequence[str]) -> None:
         dry_run=_DRY_RUN.value,
         max_restarts=_MAX_RESTARTS.value,
         annotations=parse_annotations(_ANNOTATIONS.value),
+        head_node_selector=_HEAD_NODE_SELECTOR.value,
+        head_tolerations=_HEAD_TOLERATIONS.value,
+        worker_tmp_host_path=_WORKER_TMP_HOST_PATH.value,
     )
   except ValueError as e:
     _logger.exception("Error: %s", e)
