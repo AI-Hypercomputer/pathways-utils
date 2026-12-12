@@ -43,6 +43,12 @@ _ELASTIC_DOWN_ADDITIONAL_ERROR_TYPES = frozenset([
     "DEADLINE_EXCEEDED",
     "NOT_FOUND",
     "INTERNAL",
+    # TODO: b/590827122 - Remove once sidecar session loss surfaces as a
+    # slice-down error instead of CANCELLED or UNAVAILABLE. Match these
+    # substrings instead of bare status codes because client disconnects emit
+    # CANCELLED and terminated IFRT proxy connections emit UNAVAILABLE.
+    "SidecarSession is cancelled",
+    "SidecarSession stream closed",
 ])
 
 
@@ -301,6 +307,9 @@ def is_error_due_to_slice_down(
   - DEADLINE_EXCEEDED
   - NOT_FOUND
   - INTERNAL
+  or with the following substring in the message:
+  - SidecarSession is cancelled
+  - SidecarSession stream closed
 
   Args:
     error: The error to check.
