@@ -47,17 +47,34 @@ class Workload:
       checkpoint_interval: int = 0,
       checkpoint_dir: str | None = None,
       snapshotter: Any | None = None,
+      *,
+      num_slices_per_replica: int | None = None,
   ):
     self.config = config
     self.elastic_manager = elastic_manager
+    if num_slices_per_replica is not None:
+      compile_lib.validate_num_slices_per_replica(num_slices_per_replica)
+    if self.elastic_manager is not None:
+      if (
+          num_slices_per_replica is not None
+          and num_slices_per_replica
+          != self.elastic_manager.num_slices_per_replica
+      ):
+        raise ValueError(
+            f"num_slices_per_replica ({num_slices_per_replica}) does not match"
+            " elastic_manager.num_slices_per_replica"
+            f" ({self.elastic_manager.num_slices_per_replica})."
+        )
+      self.num_slices_per_replica = self.elastic_manager.num_slices_per_replica
+    elif num_slices_per_replica is None:
+      self.num_slices_per_replica = 1
+    else:
+      self.num_slices_per_replica = num_slices_per_replica
+
     if devices is not None:
       self.devices = list(devices)
     elif self.elastic_manager is not None:
-      self.devices = [
-          d
-          for s in self.elastic_manager.active_slice_indices
-          for d in self.elastic_manager.slice_to_devices[s]
-      ]
+      self.devices = list(self.elastic_manager.active_devices)
     else:
       self.devices = list(jax.devices())
 
@@ -109,6 +126,7 @@ class Workload:
         self.devices,
         devices_per_slice=self.devices_per_slice,
         learning_rate=self.learning_rate,
+        num_slices_per_replica=self.num_slices_per_replica,
     )
     with jax.default_device(self.default_device):
       model = model_lib.SimpleModel(self.config, rngs=nnx.Rngs(42))
@@ -156,11 +174,19 @@ class Workload:
         and self.snapshot_interval > 0
         and self.step % self.snapshot_interval == 0
     ):
-      promoted = jax.device_put(self.params, self.artifacts.replicated_sharding)
+      snapshot_params = (
+          jax.device_put(self.params, self.artifacts.replicated_sharding)
+          if self.num_slices_per_replica == 1
+          else self.params
+      )
       grain_st = self.data_iterator.get_state()
       self.snapshotter.save(
           self.step,
-          {"params": promoted, "step": self.step, "grain_state": grain_st},
+          {
+              "params": snapshot_params,
+              "step": self.step,
+              "grain_state": grain_st,
+          },
       )
       _logger.info("Saved in-memory snapshot at step %d.", self.step)
 
@@ -199,6 +225,36 @@ class Workload:
     if "grain_state" in payload:
       self.data_iterator.set_state(payload["grain_state"])
     _logger.info("Restored state from in-memory snapshot.")
+
+  def restore_from_checkpoint(self) -> bool:
+    """Restores parameters, step, and iterator state from the latest checkpoint.
+
+    Sets self.step to the next step to execute (saved step + 1) because
+    checkpoints record post-step state.
+    """
+    if (
+        self.checkpoint_manager is None
+        or self.artifacts is None
+        or self.data_iterator is None
+    ):
+      return False
+    self.checkpoint_manager.wait_until_finished()
+    latest_step = self.checkpoint_manager.latest_step()
+    if latest_step is None:
+      return False
+    payload = self.checkpoint_manager.restore(
+        latest_step,
+        args=ocp.args.StandardRestore({
+            "params": self.artifacts.abstract_params,
+            "step": self.step,
+            "grain_state": self.data_iterator.get_state(),
+        }),
+    )
+    self.params = payload["params"]
+    self.step = int(payload["step"]) + 1
+    self.data_iterator.set_state(payload["grain_state"])
+    _logger.info("Restored state from checkpoint at step %d.", latest_step)
+    return True
 
   def run(self) -> list[float]:
     """Runs the training loop for total_steps and returns the losses recorded."""

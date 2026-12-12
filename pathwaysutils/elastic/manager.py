@@ -51,6 +51,36 @@ _F = TypeVar("_F", bound=Callable[..., Any])
 RetryPolicy: TypeAlias = Callable[[int, Exception], bool]
 
 
+def _group_replicas(
+    healthy_slices: Set[int],
+    previous_replicas: tuple[tuple[int, ...], ...],
+    num_slices_per_replica: int,
+) -> tuple[tuple[tuple[int, ...], ...], frozenset[int]]:
+  """Partitions healthy slices into disjoint replicas of size `num_slices_per_replica`."""
+  healthy = set(healthy_slices)
+  intact: list[tuple[int, ...]] = []
+  claimed: set[int] = set()
+  for replica in previous_replicas:
+    if (
+        len(replica) == num_slices_per_replica
+        and all(s in healthy and s not in claimed for s in replica)
+    ):
+      intact.append(replica)
+      claimed.update(replica)
+
+  remaining = sorted(healthy - claimed)
+  usable_count = (
+      len(remaining) // num_slices_per_replica
+  ) * num_slices_per_replica
+  formed = [
+      tuple(remaining[i : i + num_slices_per_replica])
+      for i in range(0, usable_count, num_slices_per_replica)
+  ]
+  spares = frozenset(remaining[usable_count:])
+  replicas = tuple(sorted((*intact, *formed), key=lambda r: r[0]))
+  return replicas, spares
+
+
 def _elastic_event_cleanup() -> None:
   """Stops any ongoing JAX profiler trace."""
   try:
@@ -98,29 +128,83 @@ class Manager:
   active_slice_indices: Set[int]
   inactive_slice_indices: Set[int]
   available_inactive_slices: Set[int]
+  _num_slices_per_replica: int
+  _lock: threading.Lock
+  _state_version: int
+  _active_replicas: tuple[tuple[int, ...], ...]
+  _active_slice_indices: frozenset[int]
+  _available_inactive_slices: frozenset[int]
   _stop_event: threading.Event | None
   _monitor_thread: threading.Thread | None
-  def __init__(self, devices: Sequence[jax.Device] | None = None) -> None:
+
+  def __init__(
+      self,
+      devices: Sequence[jax.Device] | None = None,
+      *,
+      num_slices_per_replica: int = 1,
+  ) -> None:
     """Initializes the manager.
 
     Args:
       devices: The devices to use. If None, jax.devices() is used.
+      num_slices_per_replica: Number of whole slices grouped into each replica.
+        Must be a positive integer.
     """
+    if (
+        isinstance(num_slices_per_replica, bool)
+        or not isinstance(num_slices_per_replica, int)
+        or num_slices_per_replica < 1
+    ):
+      raise ValueError("num_slices_per_replica must be a positive integer.")
     if devices is None:
       devices = jax.devices()
     self.slice_to_devices = elastic.get_slice_to_devices(devices)
+    if 0 < len(self.slice_to_devices) < num_slices_per_replica:
+      raise ValueError(
+          f"Total slice count ({len(self.slice_to_devices)}) is smaller than"
+          f" num_slices_per_replica ({num_slices_per_replica})."
+      )
+    if num_slices_per_replica > 1 and self.slice_to_devices:
+      slice_sizes = {len(devs) for devs in self.slice_to_devices.values()}
+      if len(slice_sizes) > 1:
+        raise ValueError(
+            "All slices must have the same number of devices when"
+            " num_slices_per_replica > 1."
+        )
 
+    self._num_slices_per_replica = num_slices_per_replica
+    self._lock = threading.Lock()
+    self._state_version = 0
     self.all_slice_indices = frozenset(self.slice_to_devices.keys())
 
+    self._active_replicas = ()
     self._active_slice_indices = frozenset()
-    self.available_inactive_slices = frozenset()
+    self.inactive_slice_indices = self.all_slice_indices
+    self._available_inactive_slices = frozenset()
 
-    self.active_slice_indices = elastic.get_active_slice_indices(
+    healthy_slices = elastic.get_active_slice_indices(
         slice_to_devices=self.slice_to_devices
     )
+    self._set_healthy_slices(healthy_slices)
 
     self._stop_event = None
     self._monitor_thread = None
+
+  def _set_healthy_slices(self, healthy_slices: Set[int]) -> None:
+    """Groups healthy slices into replicas and publishes state atomically."""
+    with self._lock:
+      replicas, spares = _group_replicas(
+          healthy_slices, self._active_replicas, self._num_slices_per_replica
+      )
+      self._active_replicas = replicas
+      self._active_slice_indices = frozenset(
+          slice_index for replica in replicas for slice_index in replica
+      )
+      self.inactive_slice_indices = (
+          self.all_slice_indices - self._active_slice_indices
+      )
+      self._available_inactive_slices = spares
+      self._state_version += 1
 
   def start_monitoring(self, poll_interval: float | int = 10) -> None:
     """Starts the background monitor thread.
@@ -162,36 +246,70 @@ class Manager:
         self._monitor_thread = None
         self._stop_event = None
 
+  @property
+  def num_slices_per_replica(self) -> int:
+    """The number of whole slices grouped into each replica."""
+    return self._num_slices_per_replica
+
   @functools.cached_property
   def total_slice_count(self) -> int:
     """The total number of slices."""
     return len(self.slice_to_devices)
 
   @property
+  def total_replica_count(self) -> int:
+    """The total number of complete replicas in the allocation."""
+    return self.total_slice_count // self._num_slices_per_replica
+
+  @property
+  def active_replicas(self) -> tuple[tuple[int, ...], ...]:
+    """The indices of active slices grouped into disjoint replicas."""
+    with self._lock:
+      return self._active_replicas
+
+  @property
+  def active_replica_count(self) -> int:
+    """The number of active replicas."""
+    return len(self.active_replicas)
+
+  @property
   def default_device(self) -> jax.Device:
     """The device that should be set to the default device.
 
-    This will be from one of the slices in `active_slice_indices`.
+    This will be the first device of the first replica in `active_replicas`.
     """
-    try:
-      return self.slice_to_devices[next(iter(self.active_slice_indices))][0]
-    except StopIteration as error:
-      raise ValueError("No active slices") from error
+    replicas = self.active_replicas
+    if not replicas:
+      raise ValueError("No active slices")
+    return self.slice_to_devices[replicas[0][0]][0]
 
   @property
   def active_slice_indices(self) -> frozenset[int]:
     """The indices of active slices."""
-    return self._active_slice_indices
+    with self._lock:
+      return self._active_slice_indices
 
   @active_slice_indices.setter
   def active_slice_indices(self, value: Set[int]) -> None:
-    self._active_slice_indices = frozenset(value)
-    self.inactive_slice_indices = (
-        self.all_slice_indices - self._active_slice_indices
-    )
-    self.available_inactive_slices = frozenset(
-        self.available_inactive_slices - self._active_slice_indices
-    )
+    normalized = frozenset(value)
+    with self._lock:
+      replicas, spares = _group_replicas(
+          normalized, self._active_replicas, self._num_slices_per_replica
+      )
+      if spares:
+        raise ValueError(
+            f"active_slice_indices length ({len(normalized)}) must be divisible"
+            f" by num_slices_per_replica ({self._num_slices_per_replica})."
+        )
+      self._active_replicas = replicas
+      self._active_slice_indices = normalized
+      self.inactive_slice_indices = (
+          self.all_slice_indices - self._active_slice_indices
+      )
+      self._available_inactive_slices = frozenset(
+          self._available_inactive_slices - self._active_slice_indices
+      )
+      self._state_version += 1
 
   @property
   def active_slice_count(self) -> int:
@@ -199,12 +317,44 @@ class Manager:
     return len(self.active_slice_indices)
 
   @property
+  def available_inactive_slices(self) -> frozenset[int]:
+    """The indices of healthy inactive slices outside the active mesh."""
+    with self._lock:
+      return self._available_inactive_slices
+
+  @available_inactive_slices.setter
+  def available_inactive_slices(self, value: Set[int]) -> None:
+    with self._lock:
+      self._available_inactive_slices = frozenset(value)
+      self._state_version += 1
+
+  @property
+  def available_replica_count(self) -> int:
+    """The number of complete replicas available among inactive slices."""
+    return len(self.available_inactive_slices) // self._num_slices_per_replica
+
+  @property
+  def can_scale_up(self) -> bool:
+    """Whether enough healthy inactive slices are available to add a replica."""
+    return self.available_replica_count > 0
+
+  @property
+  def spare_slice_indices(self) -> frozenset[int]:
+    """The trailing healthy inactive slices that cannot form a full replica."""
+    avail = self.available_inactive_slices
+    k = self._num_slices_per_replica
+    return frozenset(sorted(avail)[(len(avail) // k) * k :])
+
+  @property
   def active_devices(self) -> list[jax.Device]:
-    """The devices belonging to the active slices, ordered by slice index."""
-    devices = []
-    for slice_index in sorted(self.active_slice_indices):
-      devices.extend(self.slice_to_devices[slice_index])
-    return devices
+    """The devices belonging to the active slices, ordered by active replica."""
+    replicas = self.active_replicas
+    return [
+        device
+        for replica in replicas
+        for slice_index in replica
+        for device in self.slice_to_devices[slice_index]
+    ]
 
   def scale_by_active_slices(self, x: int | float) -> int | float:
     """Scale x by the number of active slices."""
@@ -223,20 +373,39 @@ class Manager:
     else:
       raise ValueError(f"Unsupported type: {type(x)=}")
 
+  def scale_by_active_replicas(self, x: int | float) -> int | float:
+    """Scales `x` by `active_replica_count / total_replica_count`."""
+    if isinstance(x, bool) or not isinstance(x, (int, float)):
+      raise ValueError(f"Unsupported type: {type(x)=}")
+    total = self.total_replica_count
+    if total == 0:
+      raise ValueError("Cannot scale when total_replica_count is 0.")
+    active = self.active_replica_count
+    if isinstance(x, int):
+      quotient, remainder = divmod(x * active, total)
+      if remainder:
+        raise ValueError(
+            f"Cannot scale {x=} by active replicas because it results in a"
+            f" remainder of {remainder=}."
+        )
+      return quotient
+    return x * active / total
+
   def _check_inactive_slices(self) -> None:
     """Checks inactive slices and updates available_inactive_slices."""
-    if not self.inactive_slice_indices:
-      _logger.debug("No inactive slices to check.")
-      if self.available_inactive_slices:
-        self.available_inactive_slices = frozenset()
-      return
+    with self._lock:
+      version = self._state_version
+      inactive = self.inactive_slice_indices
+      if not inactive:
+        _logger.debug("No inactive slices to check.")
+        if self._available_inactive_slices:
+          self._available_inactive_slices = frozenset()
+        return
+      inactive_slice_to_devices = {
+          i: self.slice_to_devices[i] for i in inactive
+      }
 
-    _logger.debug(
-        "Now checking inactive slices %s", self.inactive_slice_indices
-    )
-    inactive_slice_to_devices = {
-        i: self.slice_to_devices[i] for i in self.inactive_slice_indices
-    }
+    _logger.debug("Now checking inactive slices %s", inactive)
     found_slices = elastic.get_active_slice_indices(
         inactive_slice_to_devices
     )
@@ -245,15 +414,15 @@ class Manager:
         "Found available and inactive slices %s", found_slices
     )
 
-    # Filter against active_slice_indices in case the main thread initiated scale-up
-    # and claimed these slices while this background health check was running.
-    found_slices = found_slices - self.active_slice_indices
-
-    if found_slices != self.available_inactive_slices:
-      _logger.info(
-          "Newly available but inactive slices %s", found_slices
-      )
-      self.available_inactive_slices = frozenset(found_slices)
+    with self._lock:
+      if version != self._state_version:
+        return
+      updated = frozenset(found_slices - self._active_slice_indices)
+      if updated != self._available_inactive_slices:
+        _logger.info(
+            "Newly available but inactive slices %s", updated
+        )
+        self._available_inactive_slices = updated
 
   def _monitor_new_slices(
       self, stop_event: threading.Event, poll_interval: float | int
@@ -285,6 +454,7 @@ class Manager:
       pre_callback: Callable[..., Any] | None = None,
       on_elastic_event_callback: Callable[..., Any] | None = None,
       retry_policy: RetryPolicy | None = None,
+      minimum_replica_count: int | None = None,
   ) -> Callable[[_F], _F]:
     """Retries a function with elasticity fault tolerance.
 
@@ -337,6 +507,9 @@ class Manager:
         that triggered the retry. If it returns False, no more retries are
         attempted. If neither `retry_policy` nor `max_retries` is specified, it
         defaults to unlimited retries.
+      minimum_replica_count: The minimum number of complete replicas required to
+        run the function. Mutually exclusive with `minimum_slice_count`. If both
+        are None, defaults to `total_replica_count`.
 
     Returns:
       A decorator that retries the wrapped function.
@@ -346,11 +519,34 @@ class Manager:
       Exception: Any other exception raised by the wrapped function that is not
         due to a slice down event.
     """
-    target_slice_count = (
-        self.total_slice_count
-        if minimum_slice_count is None
-        else minimum_slice_count
-    )
+    if minimum_slice_count is not None and minimum_replica_count is not None:
+      raise ValueError(
+          "Cannot specify both minimum_slice_count and minimum_replica_count."
+      )
+    if minimum_replica_count is not None:
+      if (
+          isinstance(minimum_replica_count, bool)
+          or not isinstance(minimum_replica_count, int)
+          or minimum_replica_count < 1
+      ):
+        raise ValueError("minimum_replica_count must be positive.")
+      if minimum_replica_count > self.total_replica_count:
+        raise ValueError(
+            f"minimum_replica_count ({minimum_replica_count}) exceeds"
+            f" total_replica_count ({self.total_replica_count})."
+        )
+      target_slice_count = minimum_replica_count * self._num_slices_per_replica
+    elif minimum_slice_count is not None:
+      if self._num_slices_per_replica > 1:
+        raise ValueError(
+            "Use minimum_replica_count instead of minimum_slice_count when"
+            " num_slices_per_replica > 1."
+        )
+      target_slice_count = minimum_slice_count
+    else:
+      target_slice_count = (
+          self.total_replica_count * self._num_slices_per_replica
+      )
 
     if max_retries is not None:
       warnings.warn(
@@ -374,22 +570,21 @@ class Manager:
 
         def attempt_execution(attempt: int) -> Any:
           _logger.info("Elastic attempt %d", attempt)
-          self.active_slice_indices = elastic.wait_for_slices(
+          healthy_slices = elastic.wait_for_slices(
               slice_count=target_slice_count,
               slice_to_devices=self.slice_to_devices,
               poll_interval=poll_interval,
               timeout=timeout,
           )
-          # Reset available_inactive_slices at attempt start since
-          # active_slice_indices has just been updated by wait_for_slices.
-          self.available_inactive_slices = frozenset()
+          self._set_healthy_slices(healthy_slices)
           # Set both defaults to a device of an active slice. The process-wide
           # default covers threads that libraries run work on, which do not see
           # thread-local defaults. The thread-local default covers this thread,
           # because a thread-local default set by the caller takes precedence
           # over the process-wide default.
-          jax.config.update("jax_default_device", self.default_device)
-          with jax.default_device(self.default_device):
+          default_device = self.default_device
+          jax.config.update("jax_default_device", default_device)
+          with jax.default_device(default_device):
             if pre_callback is not None:
               pre_callback()
             return func(*args, **kwargs)
@@ -525,7 +720,7 @@ class Manager:
     if max_resizes <= 0:
       raise ValueError("max_resizes must be positive.")
     return self.elastic_retry(
-        minimum_slice_count=1,
+        minimum_replica_count=1,
         poll_interval=poll_interval,
         pre_callback=pre_callback,
         on_elastic_event_callback=on_elastic_event_callback,
