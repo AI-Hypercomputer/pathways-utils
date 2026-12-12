@@ -8,8 +8,15 @@ import re
 import sys
 from typing import Any
 from absl import flags
+from pathwaysutils import tpu_utils
 
 _logger = logging.getLogger(__name__)
+
+_TPU_INSTANCE_RE = re.compile(
+    r"(?P<prefix>tpu(?:v5e|v5|v6e|7x)):"
+    r"(?P<topology>\d+(?:x\d+){1,2}(?:_(?:twisted|untwisted))?)",
+    flags=re.ASCII,
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -79,23 +86,22 @@ def _validate_tpu_supported(tpu_instance_with_topology: str) -> None:
   # Examples:
   # tpuv6e:2x4 -> type='tpuv6e', topology='2x4'
   # tpuv5:2x2x1 -> type='tpuv5', topology='2x2x1'
-  match = re.match(
-      r"^(?:tpu(?:v5e|v5|v6e|7x)):(?P<topology>\d+(?:x\d+){1,2})$",
-      tpu_instance_with_topology,
-  )
+  match = _TPU_INSTANCE_RE.fullmatch(tpu_instance_with_topology)
 
   if match:
+    prefix = match.group("prefix")
     topology_str = match.group("topology")
-
     try:
-      _ = [int(d) for d in topology_str.split("x")]
+      _, suffix = tpu_utils.parse_topology_dimensions(topology_str)
     except ValueError as exc:
       raise ValueError(
-          f"Error: Invalid topology format '{topology_str}' in"
-          f" '{tpu_instance_with_topology}'. Expected all numbers, e.g., 2x4"
-          " for 2d topologies or 2x2x2 for 3-d topologies."
+          f"Unrecognized instance format: {tpu_instance_with_topology}."
       ) from exc
-
+    if suffix is not None and prefix != "tpu7x":
+      raise ValueError(
+          f"Topology suffix '_{suffix}' is only supported for tpu7x, got:"
+          f" {tpu_instance_with_topology}."
+      )
     return
 
   raise ValueError(

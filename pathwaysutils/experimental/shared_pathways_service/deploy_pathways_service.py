@@ -4,7 +4,6 @@ from collections.abc import Callable, Mapping, Sequence
 import dataclasses
 import datetime
 import logging
-import math
 import posixpath
 import re
 from typing import Any
@@ -12,6 +11,7 @@ from absl import app
 from absl import flags
 from kubernetes import client
 from kubernetes import config
+from pathwaysutils import tpu_utils
 from pathwaysutils.experimental.gke import jobset
 from pathwaysutils.experimental.shared_pathways_service import gke_utils
 import yaml
@@ -141,25 +141,18 @@ class TPUConfig:
 def _validate_topology(topology):
   """Validates the topology flag format."""
   try:
-    dims = topology.split("x")
-    if not (2 <= len(dims) <= 3):
-      return False
-    for dim in dims:
-      if not dim.isdigit():
-        return False
-      if int(dim) <= 0:
-        return False
-    return True
+    dims, _ = tpu_utils.parse_topology_dimensions(topology)
   except ValueError:
     return False
+  return 2 <= len(dims) <= 3
 
 
 flags.register_validator(
     "topology",
     _validate_topology,
     message=(
-        "--topology must be in the format like 'AxB' or 'AxBxC', where A, B, C"
-        " are positive integers."
+        "--topology must be in the format like 'AxB', 'AxBxC', or"
+        " 'AxBxC_twisted', where A, B, C are positive integers."
     ),
 )
 
@@ -203,8 +196,10 @@ def get_tpu_config(tpu_type: str) -> TPUConfig:
 def calculate_vms_per_slice(topology: str, chips_per_vm: int) -> int:
   """Calculates the number of VMs per slice based on the topology."""
   try:
-    dims = [int(d) for d in topology.split("x")]
-    total_chips = math.prod(dims)
+    dims, _ = tpu_utils.parse_topology_dimensions(topology)
+    if not 2 <= len(dims) <= 3:
+      raise ValueError(f"Expected 2D or 3D topology, got {topology!r}")
+    total_chips = tpu_utils.parse_topology(topology)
     if total_chips % chips_per_vm != 0:
       raise ValueError(
           f"Total chips ({total_chips}) in topology {topology} is not divisible"
@@ -213,8 +208,8 @@ def calculate_vms_per_slice(topology: str, chips_per_vm: int) -> int:
     return total_chips // chips_per_vm
   except ValueError as e:
     raise ValueError(
-        f"Invalid topology format: {topology}. Expected format like 'AxB' or"
-        f" 'AxBxC'. {e}"
+        f"Invalid topology format: {topology}. Expected format like 'AxB',"
+        f" 'AxBxC', or 'AxBxC_twisted'. {e}"
     ) from e
 
 

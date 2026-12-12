@@ -81,6 +81,19 @@ class ValidatorsTest(parameterized.TestCase):
       dict(testcase_name="tpuv5e_4x4", instance_dict={"tpuv5e:4x4": 1}),
       dict(testcase_name="tpuv5_2x2x2", instance_dict={"tpuv5:2x2x2": 1}),
       dict(testcase_name="tpuv5_2x2x4", instance_dict={"tpuv5:2x2x4": 1}),
+      dict(testcase_name="tpu7x_4x4x4", instance_dict={"tpu7x:4x4x4": 1}),
+      dict(
+          testcase_name="tpu7x_4x4x8_twisted",
+          instance_dict={"tpu7x:4x4x8_twisted": 2},
+      ),
+      dict(
+          testcase_name="tpu7x_4x8x8_twisted",
+          instance_dict={"tpu7x:4x8x8_twisted": 1},
+      ),
+      dict(
+          testcase_name="tpu7x_4x4x8_untwisted",
+          instance_dict={"tpu7x:4x4x8_untwisted": 1},
+      ),
   )
   def test_validate_tpu_instances_success(self, instance_dict):
     """Tests that valid instance lists pass validation."""
@@ -189,6 +202,53 @@ class ValidatorsTest(parameterized.TestCase):
           testcase_name="tpuv6e_4_dims",
           instance_dict={"tpuv6e:1x2x3x4": 1},
           expected_regex="Unrecognized instance format: tpuv6e:1x2x3x4.",
+      ),
+      dict(
+          testcase_name="tpuv6e_twisted_rejected",
+          instance_dict={"tpuv6e:4x4x8_twisted": 1},
+          expected_regex=(
+              "Topology suffix '_twisted' is only supported for tpu7x, got:"
+              " tpuv6e:4x4x8_twisted."
+          ),
+      ),
+      dict(
+          testcase_name="tpuv5e_twisted_rejected",
+          instance_dict={"tpuv5e:4x4x8_twisted": 1},
+          expected_regex=(
+              "Topology suffix '_twisted' is only supported for tpu7x, got:"
+              " tpuv5e:4x4x8_twisted."
+          ),
+      ),
+      dict(
+          testcase_name="tpuv5_twisted_rejected",
+          instance_dict={"tpuv5:4x4x8_twisted": 1},
+          expected_regex=(
+              "Topology suffix '_twisted' is only supported for tpu7x, got:"
+              " tpuv5:4x4x8_twisted."
+          ),
+      ),
+      dict(
+          testcase_name="tpuv6e_untwisted_rejected",
+          instance_dict={"tpuv6e:4x4x8_untwisted": 1},
+          expected_regex=(
+              "Topology suffix '_untwisted' is only supported for tpu7x, got:"
+              " tpuv6e:4x4x8_untwisted."
+          ),
+      ),
+      dict(
+          testcase_name="tpu7x_2d_twisted_rejected",
+          instance_dict={"tpu7x:4x8_twisted": 1},
+          expected_regex="Unrecognized instance format: tpu7x:4x8_twisted.",
+      ),
+      dict(
+          testcase_name="tpu7x_trailing_newline_rejected",
+          instance_dict={"tpu7x:4x4x8_twisted\n": 1},
+          expected_regex="Unrecognized instance format: tpu7x:4x4x8_twisted\n.",
+      ),
+      dict(
+          testcase_name="tpu7x_non_ascii_digits_rejected",
+          instance_dict={"tpu7x:4x4x\u0668": 1},
+          expected_regex="Unrecognized instance format: tpu7x:4x4x\u0668.",
       ),
       dict(
           testcase_name="multiple_keys",

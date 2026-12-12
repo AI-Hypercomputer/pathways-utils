@@ -1837,6 +1837,19 @@ class ISCPathwaysTest(parameterized.TestCase):
       ):
         pass
 
+  def test_get_total_chips_supports_twisted_topology(self):
+    manager = isc_pathways._ISCPathways(
+        cluster="test-cluster",
+        project="test-project",
+        region="test-region",
+        gcs_bucket="test-bucket",
+        pathways_service="test-service-pathways-head:1234",
+        expected_tpu_instances={"tpu7x:4x4x8_twisted": 2},
+        proxy_job_name="test-proxy",
+        proxy_server_image="test-image:latest",
+    )
+    self.assertEqual(manager.total_chips, 256)
+
 
 if __name__ == "__main__":
   absltest.main()

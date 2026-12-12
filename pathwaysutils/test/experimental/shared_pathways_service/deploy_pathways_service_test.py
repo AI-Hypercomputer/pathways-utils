@@ -63,6 +63,67 @@ class DeployPathwaysServiceTest(parameterized.TestCase):
   def test_calculate_vms_per_slice_valid(self):
     vms = deploy_pathways_service.calculate_vms_per_slice("4x8", 4)
     self.assertEqual(vms, 8)
+    twisted_vms = deploy_pathways_service.calculate_vms_per_slice(
+        "4x4x8_twisted", 4
+    )
+    self.assertEqual(twisted_vms, 32)
+
+  def test_validate_topology_flag(self):
+    self.assertTrue(deploy_pathways_service._validate_topology("4x8"))
+    self.assertTrue(deploy_pathways_service._validate_topology("4x4x8_twisted"))
+    self.assertTrue(
+        deploy_pathways_service._validate_topology("4x4x8_untwisted")
+    )
+    self.assertFalse(deploy_pathways_service._validate_topology("4x8_twisted"))
+    self.assertFalse(deploy_pathways_service._validate_topology("4"))
+
+  def test_run_deployment_twisted_topology_dry_run(self):
+    captured_config = {}
+
+    def capture_yaml_dump(config, *args, **kwargs):
+      del args, kwargs
+      captured_config.update(config)
+      return ""
+
+    with mock.patch.object(
+        deploy_pathways_service.yaml, "dump", side_effect=capture_yaml_dump
+    ):
+      deploy_pathways_service.run_deployment(
+          tpu_type="tpu7x",
+          topology="4x4x8_twisted",
+          num_slices=1,
+          jobset_name="test-jobset",
+          gcs_bucket="gs://test-bucket",
+          server_image="server-image",
+          sidecar_image=None,
+          dry_run=True,
+      )
+
+    head_job = next(
+        j
+        for j in captured_config["spec"]["replicatedJobs"]
+        if j["name"] == "pathways-head"
+    )
+    rm_args = head_job["template"]["spec"]["template"]["spec"]["containers"][0][
+        "args"
+    ]
+    self.assertIn("--instance_type=tpu7x:4x4x8_twisted", rm_args)
+
+    worker_job = next(
+        j
+        for j in captured_config["spec"]["replicatedJobs"]
+        if j["name"] == "pathways-worker"
+    )
+    self.assertEqual(worker_job["template"]["spec"]["completions"], 32)
+    worker_pod_template = worker_job["template"]["spec"]["template"]
+    self.assertEqual(
+        worker_pod_template["metadata"]["annotations"],
+        {"cloud.google.com/gke-tpu-slice-topology": "4x4x8_twisted"},
+    )
+    self.assertEqual(
+        worker_pod_template["spec"]["nodeSelector"],
+        {"cloud.google.com/gke-tpu-accelerator": "tpu7x"},
+    )
 
   def test_calculate_vms_per_slice_invalid_format(self):
     with self.assertRaises(ValueError):

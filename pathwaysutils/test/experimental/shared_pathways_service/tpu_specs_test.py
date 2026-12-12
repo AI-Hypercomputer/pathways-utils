@@ -30,6 +30,8 @@ class TpuSpecsTest(parameterized.TestCase):
       ("v5e_large", "4x8", 4, 8),
       ("v5e_multi", "8x8", 4, 16),
       ("3d_topology", "2x2x2", 4, 2),
+      ("3d_twisted", "4x4x8_twisted", 4, 32),
+      ("3d_untwisted", "4x4x8_untwisted", 4, 32),
   )
   def test_calculate_vms_per_slice(self, topology, chips_per_vm, expected_vms):
     self.assertEqual(
@@ -49,6 +51,7 @@ class TpuSpecsTest(parameterized.TestCase):
       ("v5p", "tpuv5:8x8", ("v5p", "8x8")),
       ("v6e", "tpuv6e:4x4", ("v6e", "4x4")),
       ("tpu7x", "tpu7x:4x4", ("tpu7x", "4x4")),
+      ("tpu7x_twisted", "tpu7x:4x4x8_twisted", ("tpu7x", "4x4x8_twisted")),
   )
   def test_parse_tpu_type_string(self, tpu_type_str, expected):
     self.assertEqual(tpu_specs.parse_tpu_type_string(tpu_type_str), expected)

@@ -20,6 +20,7 @@ import warnings
 import jax
 import jax.extend.backend as jax_backend
 import pathwaysutils
+from pathwaysutils import tpu_utils
 from pathwaysutils.experimental.shared_pathways_service import gke_utils
 from pathwaysutils.experimental.shared_pathways_service import metrics_collector
 from pathwaysutils.experimental.shared_pathways_service import validators
@@ -395,13 +396,8 @@ class _ISCPathways:
     """Calculates total chips from expected_tpu_instances."""
     total_chips = 0
     for tpu_type, count in self.expected_tpu_instances.items():
-      parts = tpu_type.split(":")
-      topology = parts[1]
-      dimensions = [int(d) for d in topology.split("x")]
-      chips_per_instance = 1
-      for d in dimensions:
-        chips_per_instance *= d
-      total_chips += chips_per_instance * count
+      _, topology = tpu_type.split(":", 1)
+      total_chips += tpu_utils.parse_topology(topology) * count
     return total_chips
 
   @property
