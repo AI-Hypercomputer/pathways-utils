@@ -2,7 +2,8 @@
 
 import dataclasses
 import logging
-import math
+
+from pathwaysutils import tpu_utils
 
 _logger = logging.getLogger(__name__)
 
@@ -55,9 +56,10 @@ def get_tpu_config(tpu_type: str) -> TPUConfig:
 
 def calculate_vms_per_slice(topology: str, chips_per_vm: int) -> int:
   """Calculates the number of VMs per slice based on the topology."""
+  if chips_per_vm <= 0:
+    raise ValueError(f"chips_per_vm must be positive, got {chips_per_vm}")
   try:
-    dims = [int(d) for d in topology.split("x")]
-    total_chips = math.prod(dims)
+    total_chips = tpu_utils.parse_topology(topology)
     if total_chips % chips_per_vm != 0:
       raise ValueError(
           f"Total chips ({total_chips}) in topology {topology} is not divisible"
