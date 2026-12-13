@@ -95,9 +95,10 @@ class Manager:
 
   slice_to_devices: Mapping[int, Sequence[jax.Device]]
   all_slice_indices: Set[int]
-  active_slice_indices: Set[int]
-  inactive_slice_indices: Set[int]
-  available_inactive_slices: Set[int]
+  _state_lock: threading.Lock
+  _active_slice_indices: frozenset[int]
+  _inactive_slice_indices: frozenset[int]
+  _available_inactive_slices: frozenset[int]
   _stop_event: threading.Event | None
   _monitor_thread: threading.Thread | None
   def __init__(self, devices: Sequence[jax.Device] | None = None) -> None:
@@ -112,8 +113,10 @@ class Manager:
 
     self.all_slice_indices = frozenset(self.slice_to_devices.keys())
 
+    self._state_lock = threading.Lock()
     self._active_slice_indices = frozenset()
-    self.available_inactive_slices = frozenset()
+    self._inactive_slice_indices = self.all_slice_indices
+    self._available_inactive_slices = frozenset()
 
     self.active_slice_indices = elastic.get_active_slice_indices(
         slice_to_devices=self.slice_to_devices
@@ -181,17 +184,41 @@ class Manager:
   @property
   def active_slice_indices(self) -> frozenset[int]:
     """The indices of active slices."""
-    return self._active_slice_indices
+    with self._state_lock:
+      return self._active_slice_indices
 
   @active_slice_indices.setter
   def active_slice_indices(self, value: Set[int]) -> None:
-    self._active_slice_indices = frozenset(value)
-    self.inactive_slice_indices = (
-        self.all_slice_indices - self._active_slice_indices
-    )
-    self.available_inactive_slices = frozenset(
-        self.available_inactive_slices - self._active_slice_indices
-    )
+    with self._state_lock:
+      self._active_slice_indices = frozenset(value)
+      self._inactive_slice_indices = frozenset(
+          self.all_slice_indices - self._active_slice_indices
+      )
+      self._available_inactive_slices = frozenset(
+          self._available_inactive_slices - self._active_slice_indices
+      )
+
+  @property
+  def inactive_slice_indices(self) -> frozenset[int]:
+    """The indices of inactive slices."""
+    with self._state_lock:
+      return self._inactive_slice_indices
+
+  @inactive_slice_indices.setter
+  def inactive_slice_indices(self, value: Set[int]) -> None:
+    with self._state_lock:
+      self._inactive_slice_indices = frozenset(value)
+
+  @property
+  def available_inactive_slices(self) -> frozenset[int]:
+    """The indices of inactive slices detected as healthy."""
+    with self._state_lock:
+      return self._available_inactive_slices
+
+  @available_inactive_slices.setter
+  def available_inactive_slices(self, value: Set[int]) -> None:
+    with self._state_lock:
+      self._available_inactive_slices = frozenset(value)
 
   @property
   def active_slice_count(self) -> int:
@@ -225,18 +252,18 @@ class Manager:
 
   def _check_inactive_slices(self) -> None:
     """Checks inactive slices and updates available_inactive_slices."""
-    if not self.inactive_slice_indices:
-      _logger.debug("No inactive slices to check.")
-      if self.available_inactive_slices:
-        self.available_inactive_slices = frozenset()
-      return
+    with self._state_lock:
+      inactive_slices = self._inactive_slice_indices
+      if not inactive_slices:
+        _logger.debug("No inactive slices to check.")
+        if self._available_inactive_slices:
+          self._available_inactive_slices = frozenset()
+        return
+      inactive_slice_to_devices = {
+          i: self.slice_to_devices[i] for i in inactive_slices
+      }
 
-    _logger.debug(
-        "Now checking inactive slices %s", self.inactive_slice_indices
-    )
-    inactive_slice_to_devices = {
-        i: self.slice_to_devices[i] for i in self.inactive_slice_indices
-    }
+    _logger.debug("Now checking inactive slices %s", inactive_slices)
     found_slices = elastic.get_active_slice_indices(
         inactive_slice_to_devices
     )
@@ -245,15 +272,16 @@ class Manager:
         "Found available and inactive slices %s", found_slices
     )
 
-    # Filter against active_slice_indices in case the main thread initiated scale-up
-    # and claimed these slices while this background health check was running.
-    found_slices = found_slices - self.active_slice_indices
-
-    if found_slices != self.available_inactive_slices:
-      _logger.info(
-          "Newly available but inactive slices %s", found_slices
-      )
-      self.available_inactive_slices = frozenset(found_slices)
+    # Atomically filter against current inactive slices before publishing so
+    # slices claimed by the main thread during the health check cannot be
+    # written into available_inactive_slices.
+    with self._state_lock:
+      filtered_slices = frozenset(found_slices) & self._inactive_slice_indices
+      if filtered_slices != self._available_inactive_slices:
+        _logger.info(
+            "Newly available but inactive slices %s", filtered_slices
+        )
+        self._available_inactive_slices = filtered_slices
 
   def _monitor_new_slices(
       self, stop_event: threading.Event, poll_interval: float | int
@@ -374,15 +402,20 @@ class Manager:
 
         def attempt_execution(attempt: int) -> Any:
           _logger.info("Elastic attempt %d", attempt)
-          self.active_slice_indices = elastic.wait_for_slices(
+          new_active_slices = elastic.wait_for_slices(
               slice_count=target_slice_count,
               slice_to_devices=self.slice_to_devices,
               poll_interval=poll_interval,
               timeout=timeout,
           )
-          # Reset available_inactive_slices at attempt start since
-          # active_slice_indices has just been updated by wait_for_slices.
-          self.available_inactive_slices = frozenset()
+          # Atomically update active_slice_indices and reset
+          # available_inactive_slices at attempt start.
+          with self._state_lock:
+            self._active_slice_indices = frozenset(new_active_slices)
+            self._inactive_slice_indices = frozenset(
+                self.all_slice_indices - self._active_slice_indices
+            )
+            self._available_inactive_slices = frozenset()
           # Set both defaults to a device of an active slice. The process-wide
           # default covers threads that libraries run work on, which do not see
           # thread-local defaults. The thread-local default covers this thread,
