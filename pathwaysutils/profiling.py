@@ -383,16 +383,20 @@ def stop_trace() -> Any:
       `jax.profiler.stop_trace` fails to stop the trace. The JAX trace is
       stopped even if stopping the Pathways trace fails.
   """
+  has_active_trace = False
+  profile_data: Any = None
   try:
     with _profile_state.lock:
       if _profile_state.executable is None:
         raise RuntimeError("stop_trace called before a trace is being taken!")
+      has_active_trace = True
       try:
         _profile_state.call_profile_executable()
       finally:
         _profile_state.reset()
   finally:
-    profile_data = _original_stop_trace()
+    if has_active_trace:
+      profile_data = _original_stop_trace()
   return profile_data
 
 

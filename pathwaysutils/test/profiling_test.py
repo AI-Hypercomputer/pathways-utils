@@ -420,10 +420,14 @@ class ProfilingTest(parameterized.TestCase):
       self.assertEqual(out_aval.dtype, jnp.object_)
 
   def test_stop_trace_before_start_error(self):
+    self.mock_original_stop_trace.side_effect = RuntimeError(
+        "No profile started"
+    )
     with self.assertRaisesRegex(
         RuntimeError, "stop_trace called before a trace is being taken!"
     ):
       profiling.stop_trace()
+    self.mock_original_stop_trace.assert_not_called()
 
   def test_start_trace_returns_original_start_trace_result(self):
     result = profiling.start_trace("gs://test_bucket/test_dir")
