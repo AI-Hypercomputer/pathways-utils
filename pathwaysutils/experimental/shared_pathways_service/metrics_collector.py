@@ -135,6 +135,7 @@ class MetricsCollector:
     # Guarded by `self._lock`, so that a point is either buffered before
     # `close()` drains the buffer or dropped.
     self._closed = False
+    self._drained_event = threading.Event()
     for descriptor in _METRIC_DESCRIPTORS:
       self._create_metric_descriptor(**descriptor)
     self._flusher_thread = threading.Thread(
@@ -237,19 +238,24 @@ class MetricsCollector:
     the interpreter exits.
     """
     with self._lock:
-      if self._closed:
-        return
+      already_closed = self._closed
       self._closed = True
-    atexit.unregister(self.close)
-    self._stop_event.set()
-    if self._flusher_thread is not threading.current_thread():
-      self._flusher_thread.join(timeout=_FLUSHER_JOIN_TIMEOUT_S)
-      if self._flusher_thread.is_alive():
-        _logger.warning(
-            "Metrics flusher thread did not stop within %s seconds.",
-            _FLUSHER_JOIN_TIMEOUT_S,
-        )
-    self._shutdown()
+    if already_closed:
+      self._drained_event.wait()
+      return
+    try:
+      atexit.unregister(self.close)
+      self._stop_event.set()
+      if self._flusher_thread is not threading.current_thread():
+        self._flusher_thread.join(timeout=_FLUSHER_JOIN_TIMEOUT_S)
+        if self._flusher_thread.is_alive():
+          _logger.warning(
+              "Metrics flusher thread did not stop within %s seconds.",
+              _FLUSHER_JOIN_TIMEOUT_S,
+          )
+      self._shutdown()
+    finally:
+      self._drained_event.set()
 
   def _shutdown(self):
     """Synchronously drains the final state of the queue before exiting."""
