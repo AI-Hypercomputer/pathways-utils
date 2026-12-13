@@ -20,7 +20,7 @@ handling without cordoning or deleting physical pods.
 import os
 
 os.environ["XLA_FLAGS"] = (
-    os.environ.get("XLA_FLAGS", "") + " --xla_force_host_platform_device_count=4"
+    os.environ.get("XLA_FLAGS", "") + " --xla_force_host_platform_device_count=6"
 )
 
 from absl.testing import absltest
@@ -30,6 +30,7 @@ import jax.numpy as jnp
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 import numpy as np
 from pathwaysutils.elastic import elastic
+from pathwaysutils.elastic import manager
 from pathwaysutils.test import mock_fault_injection
 
 
@@ -122,6 +123,114 @@ class ElasticSimulatedFaultIntegrationTest(parameterized.TestCase):
 
     _ = arr.block_until_ready()
     np.testing.assert_array_equal(np.asarray(arr), [1.0, 2.0])
+
+  def _make_synthetic_manager(
+      self, num_slices: int, num_slices_per_replica: int
+  ) -> manager.Manager:
+    elastic_manager = manager.Manager(
+        devices=[], num_slices_per_replica=num_slices_per_replica
+    )
+    elastic_manager.slice_to_devices = {
+        i: [self.devices[i]] for i in range(num_slices)
+    }
+    elastic_manager.all_slice_indices = frozenset(range(num_slices))
+    return elastic_manager
+
+  def test_manager_multi_slice_scale_down_re_pair_and_scale_up(self):
+    elastic_manager = self._make_synthetic_manager(
+        num_slices=6, num_slices_per_replica=2
+    )
+    self.addCleanup(elastic_manager.close)
+    seen_replicas = []
+
+    @elastic_manager.elastic_retry(
+        minimum_replica_count=1,
+        poll_interval=60,
+        retry_policy=manager.ElasticRetryLimit(4),
+    )
+    def run():
+      seen_replicas.append(elastic_manager.active_replicas)
+      if len(seen_replicas) == 1:
+        arr = self._create_array((0, 1))
+        self.simulator.mark_slice_lost(1, elastic_manager.slice_to_devices)
+        arr.block_until_ready()
+      elif len(seen_replicas) == 2:
+        self.assertEqual(elastic_manager.spare_slice_indices, frozenset({0}))
+        self.assertEqual(elastic_manager.default_device, self.devices[2])
+        for _ in range(2):
+          elastic_manager._check_inactive_slices()
+          self.assertFalse(elastic_manager.can_scale_up)
+        arr = self._create_array((2, 3))
+        self.simulator.mark_slice_lost(3, elastic_manager.slice_to_devices)
+        arr.block_until_ready()
+      elif len(seen_replicas) == 3:
+        self.assertEqual(
+            elastic_manager.active_devices,
+            [self.devices[i] for i in (0, 2, 4, 5)],
+        )
+        self.assertEqual(elastic_manager.spare_slice_indices, frozenset())
+        self.simulator.mark_slice_connected(1, elastic_manager.slice_to_devices)
+        elastic_manager._check_inactive_slices()
+        self.assertFalse(elastic_manager.can_scale_up)
+        self.simulator.mark_slice_connected(3, elastic_manager.slice_to_devices)
+        elastic_manager._check_inactive_slices()
+        self.assertTrue(elastic_manager.can_scale_up)
+        raise manager.ScaleUpSignalError("scale up")
+      return "ok"
+
+    self.assertEqual(run(), "ok")
+    self.assertEqual(
+        seen_replicas,
+        [
+            ((0, 1), (2, 3), (4, 5)),
+            ((2, 3), (4, 5)),
+            ((0, 2), (4, 5)),
+            ((0, 2), (1, 3), (4, 5)),
+        ],
+    )
+
+  def test_manager_multi_slice_4_to_2_to_4_and_cross_replica_failure(self):
+    elastic_manager = self._make_synthetic_manager(
+        num_slices=4, num_slices_per_replica=2
+    )
+    self.addCleanup(elastic_manager.close)
+    seen_replicas = []
+
+    @elastic_manager.elastic_retry(
+        minimum_replica_count=1,
+        poll_interval=60,
+        retry_policy=manager.ElasticRetryLimit(4),
+    )
+    def run():
+      seen_replicas.append(elastic_manager.active_replicas)
+      if len(seen_replicas) == 1:
+        arr = self._create_array((0, 1))
+        self.simulator.mark_slice_lost(1, elastic_manager.slice_to_devices)
+        arr.block_until_ready()
+      elif len(seen_replicas) == 2:
+        self.assertEqual(elastic_manager.spare_slice_indices, frozenset({0}))
+        self.assertFalse(elastic_manager.can_scale_up)
+        self.simulator.mark_slice_connected(1, elastic_manager.slice_to_devices)
+        elastic_manager._check_inactive_slices()
+        self.assertEqual(
+            elastic_manager.available_inactive_slices, frozenset({0, 1})
+        )
+        self.assertEqual(elastic_manager.available_replica_count, 1)
+        self.assertTrue(elastic_manager.can_scale_up)
+        raise manager.ScaleUpSignalError("scale up")
+      elif len(seen_replicas) == 3:
+        arr = self._create_array((1, 2))
+        self.simulator.mark_slice_lost(1, elastic_manager.slice_to_devices)
+        self.simulator.mark_slice_lost(2, elastic_manager.slice_to_devices)
+        arr.block_until_ready()
+      self.assertEqual(elastic_manager.spare_slice_indices, frozenset())
+      return "ok"
+
+    self.assertEqual(run(), "ok")
+    self.assertEqual(
+        seen_replicas,
+        [((0, 1), (2, 3)), ((2, 3),), ((0, 1), (2, 3)), ((0, 3),)],
+    )
 
 
 if __name__ == "__main__":
