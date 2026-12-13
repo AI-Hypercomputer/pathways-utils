@@ -21,6 +21,7 @@ from absl.testing import absltest
 from flax import nnx
 import jax
 from jax import numpy as jnp
+from jax.experimental import mesh_utils
 import numpy as np
 from pathwaysutils.elastic import manager
 from extras.simple_model import compile as compile_lib
@@ -28,10 +29,11 @@ from extras.simple_model import config as config_lib
 from extras.simple_model import data as data_lib
 from extras.simple_model import model as model_lib
 from extras.simple_model import workload as workload_lib
+from pathwaysutils.test import mock_fault_injection
 
 
 def setUpModule():
-  jax.config.update("jax_num_cpu_devices", 2)
+  jax.config.update("jax_num_cpu_devices", 8)
 
 
 class SimpleModelTest(absltest.TestCase):
@@ -352,6 +354,8 @@ class SimpleModelTest(absltest.TestCase):
     mock_dev0 = mock.MagicMock(spec=jax.Device)
     mock_dev1 = mock.MagicMock(spec=jax.Device)
     mock_mgr.default_device = mock_dev1
+    mock_mgr.active_devices = [mock_dev1]
+    mock_mgr.num_slices_per_replica = 1
     mock_mgr.active_slice_indices = frozenset([1])
     mock_mgr.slice_to_devices = {0: [mock_dev0], 1: [mock_dev1]}
 
@@ -370,6 +374,336 @@ class SimpleModelTest(absltest.TestCase):
         devices_per_slice=4,
     )
     self.assertEqual(workload_explicit.devices_per_slice, 4)
+
+  def test_compute_mesh_shape_multi_slice_and_validation(self):
+    self.assertEqual(
+        compile_lib.compute_mesh_shape(
+            16, devices_per_slice=4, num_slices_per_replica=2
+        ),
+        (2, 8),
+    )
+    self.assertEqual(
+        compile_lib.compute_mesh_shape(
+            8, devices_per_slice=4, num_slices_per_replica=2
+        ),
+        (1, 8),
+    )
+    for invalid in (0, -1, True, False, 1.5, "2"):
+      with self.assertRaisesRegex(
+          ValueError, "num_slices_per_replica must be a positive integer."
+      ):
+        compile_lib.compute_mesh_shape(
+            8, devices_per_slice=4, num_slices_per_replica=invalid  # pyrefly: ignore[bad-argument-type]
+        )
+    with self.assertRaises(ValueError):
+      compile_lib.compute_mesh_shape(
+          8, devices_per_slice=0, num_slices_per_replica=2
+      )
+    with self.assertRaises(ValueError):
+      compile_lib.compute_mesh_shape(
+          0, devices_per_slice=4, num_slices_per_replica=2
+      )
+    with self.assertRaises(ValueError):
+      compile_lib.compute_mesh_shape(
+          12, devices_per_slice=4, num_slices_per_replica=2
+      )
+
+  def test_compile_training_step_multi_slice_validation_and_mp1(self):
+    devices = jax.devices()[:8]
+    for invalid in (0, -1, True, "2"):
+      with self.assertRaisesRegex(
+          ValueError, "num_slices_per_replica must be a positive integer."
+      ):
+        compile_lib.compile_training_step(
+            self.config,
+            devices[:2],
+            devices_per_slice=2,
+            num_slices_per_replica=invalid,  # pyrefly: ignore[bad-argument-type]
+        )
+    with self.assertRaisesRegex(ValueError, "mesh_shape cannot be specified"):
+      compile_lib.compile_training_step(
+          self.config,
+          devices,
+          devices_per_slice=2,
+          mesh_shape=(2, 4),
+          num_slices_per_replica=2,
+      )
+    with self.assertRaises(ValueError):
+      compile_lib.compile_training_step(
+          self.config, devices, devices_per_slice=0, num_slices_per_replica=2
+      )
+    with self.assertRaises(ValueError):
+      compile_lib.compile_training_step(
+          self.config,
+          devices[:6],
+          devices_per_slice=2,
+          num_slices_per_replica=2,
+      )
+
+    bad_fsdp_config = config_lib.ModelConfig(
+        vocab_size=63,
+        hidden_size=32,
+        intermediate_size=64,
+        num_heads=4,
+        head_dim=8,
+        num_layers=1,
+        per_device_batch_size=1,
+        seq_len=8,
+    )
+    with self.assertRaisesRegex(ValueError, "leading dimension"):
+      compile_lib.compile_training_step(
+          bad_fsdp_config,
+          devices[:4],
+          devices_per_slice=2,
+          num_slices_per_replica=2,
+      )
+
+    bad_mp_config = config_lib.ModelConfig(
+        vocab_size=64,
+        hidden_size=30,
+        intermediate_size=60,
+        num_heads=3,
+        head_dim=10,
+        num_layers=1,
+        per_device_batch_size=1,
+        seq_len=8,
+    )
+    with self.assertRaisesRegex(ValueError, "trailing dimension"):
+      compile_lib.compile_training_step(
+          bad_mp_config,
+          devices,
+          devices_per_slice=4,
+          num_slices_per_replica=2,
+      )
+
+    _, mp1_artifacts = compile_lib.compile_training_step(
+        self.config,
+        devices[:4],
+        devices_per_slice=1,
+        num_slices_per_replica=2,
+    )
+    self.assertEqual(mp1_artifacts.mesh.axis_names, ("dp", "fsdp", "mp"))
+    self.assertEqual(mp1_artifacts.mesh.shape, {"dp": 2, "fsdp": 2, "mp": 1})
+    self.assertEqual(
+        mp1_artifacts.param_shardings.embedder.embedding.value.spec,
+        jax.sharding.PartitionSpec("fsdp", None),
+    )
+
+  def test_compile_training_step_non_cpu_preserves_slice_order(self):
+    _, fake_s2d = mock_fault_injection.create_mock_devices(
+        num_slices=5, devices_per_slice=2, platform="tpu"
+    )
+    ordered_devices = fake_s2d[0] + fake_s2d[4] + fake_s2d[2] + fake_s2d[3]
+    real_mesh_devices = np.array(jax.devices()[:8]).reshape((2, 2, 2))
+    with mock.patch.object(
+        mesh_utils,
+        "create_hybrid_device_mesh",
+        return_value=real_mesh_devices,
+        autospec=True,
+    ) as mock_hybrid:
+      _, artifacts = compile_lib.compile_training_step(
+          self.config,
+          ordered_devices,
+          devices_per_slice=2,
+          num_slices_per_replica=2,
+      )
+
+    mock_hybrid.assert_called_once_with(
+        (1, 1, 2),
+        (2, 2, 1),
+        ordered_devices,
+        should_sort_granules_by_key=False,
+    )
+    self.assertEqual(artifacts.mesh.axis_names, ("dp", "fsdp", "mp"))
+    self.assertEqual(artifacts.mesh.shape, {"dp": 2, "fsdp": 2, "mp": 2})
+
+  def test_workload_num_slices_per_replica_and_empty_checkpoint_restore(self):
+    devices = jax.devices()[:4]
+    standalone = workload_lib.Workload(
+        config=self.config,
+        devices=devices,
+        devices_per_slice=2,
+        num_slices_per_replica=2,
+    )
+    self.assertEqual(standalone.num_slices_per_replica, 2)
+    self.assertFalse(standalone.restore_from_checkpoint())
+
+    mock_mgr = mock.MagicMock(spec=manager.Manager)
+    mock_mgr.num_slices_per_replica = 2
+    mock_mgr.active_devices = list(devices)
+    mock_mgr.slice_to_devices = {0: list(devices[:2]), 1: list(devices[2:])}
+    inherited = workload_lib.Workload(
+        config=self.config, elastic_manager=mock_mgr
+    )
+    self.assertEqual(inherited.num_slices_per_replica, 2)
+
+    with self.assertRaisesRegex(ValueError, "does not match"):
+      workload_lib.Workload(
+          config=self.config,
+          elastic_manager=mock_mgr,
+          num_slices_per_replica=1,
+      )
+    with self.assertRaisesRegex(
+        ValueError, "num_slices_per_replica must be a positive integer."
+    ):
+      workload_lib.Workload(
+          config=self.config,
+          devices=devices,
+          num_slices_per_replica=True,
+      )
+
+    empty_ckpt_workload = workload_lib.Workload(
+        config=self.config,
+        devices=devices[:1],
+        devices_per_slice=1,
+        checkpoint_interval=1,
+        checkpoint_dir=self.temp_dir.name,
+    )
+    try:
+      self.assertFalse(empty_ckpt_workload.restore_from_checkpoint())
+      empty_ckpt_workload.initialize()
+      self.assertFalse(empty_ckpt_workload.restore_from_checkpoint())
+    finally:
+      empty_ckpt_workload.close()
+
+  def test_multi_slice_dp_fsdp_resize_snapshot_and_checkpoint_restore(self):
+    devices = jax.devices()[:8]
+    self.assertLen(devices, 8)
+    slice_to_devices = {i: list(devices[2 * i : 2 * i + 2]) for i in range(4)}
+    elastic_manager = manager.Manager(devices=[], num_slices_per_replica=2)
+    elastic_manager.slice_to_devices = slice_to_devices
+    elastic_manager.all_slice_indices = frozenset(range(4))
+    self.addCleanup(elastic_manager.close)
+
+    mock_snapshotter = mock.MagicMock()
+    saved_embedding: np.ndarray | None = None
+    saved_grain_state = None
+    attempt2_embedding: np.ndarray | None = None
+    attempt2_grain_state = None
+    attempt_meshes = []
+
+    with mock_fault_injection.DeviceLossSimulator() as simulator:
+
+      @elastic_manager.elastic_retry(
+          minimum_replica_count=1,
+          poll_interval=60,
+          retry_policy=manager.ElasticRetryLimit(3),
+      )
+      def run():
+        nonlocal saved_embedding, saved_grain_state
+        nonlocal attempt2_embedding, attempt2_grain_state
+        workload = workload_lib.Workload(
+            config=self.config,
+            elastic_manager=elastic_manager,
+            learning_rate=0.001,
+            total_steps=3,
+            snapshot_interval=1,
+            snapshotter=mock_snapshotter,
+            checkpoint_interval=1,
+            checkpoint_dir=self.temp_dir.name,
+        )
+        try:
+          workload.initialize()
+          assert workload.artifacts is not None
+          assert workload.data_iterator is not None
+          attempt_meshes.append(dict(workload.artifacts.mesh.shape))
+          self.assertEqual(
+              workload.artifacts.mesh.axis_names, ("dp", "fsdp", "mp")
+          )
+          self.assertEqual(
+              workload.artifacts.data_sharding.spec,
+              jax.sharding.PartitionSpec(("dp", "fsdp"), None),
+          )
+          self.assertEqual(
+              workload.artifacts.param_shardings.embedder.embedding.value.spec,
+              jax.sharding.PartitionSpec("fsdp", "mp"),
+          )
+          self.assertEqual(
+              workload.artifacts.param_shardings.layers[
+                  0
+              ].rmsnorm_1.scale.value.spec,
+              jax.sharding.PartitionSpec(),
+          )
+          self.assertEqual(
+              workload.artifacts.param_shardings.output_scale.value.spec,
+              jax.sharding.PartitionSpec(),
+          )
+
+          if len(attempt_meshes) == 1:
+            loss = workload.run_step()
+            self.assertTrue(np.isfinite(loss))
+            saved_step, saved_payload = mock_snapshotter.save.call_args[0]
+            self.assertEqual(saved_step, 1)
+            self.assertEqual(
+                saved_payload["params"].embedder.embedding.value.sharding.spec,
+                jax.sharding.PartitionSpec("fsdp", "mp"),
+            )
+            saved_embedding = np.asarray(
+                workload.params.embedder.embedding.value
+            )
+            saved_grain_state = workload.data_iterator.get_state()
+            probe = jax.device_put(jnp.array([1.0]), slice_to_devices[1][0])
+            workload.close()
+            simulator.mark_slice_lost(1, slice_to_devices)
+            probe.block_until_ready()
+          elif len(attempt_meshes) == 2:
+            self.assertEqual(
+                workload.devices, slice_to_devices[2] + slice_to_devices[3]
+            )
+            self.assertTrue(workload.restore_from_checkpoint())
+            self.assertEqual(workload.step, 2)
+            self.assertEqual(
+                workload.data_iterator.get_state(), saved_grain_state
+            )
+            assert saved_embedding is not None
+            np.testing.assert_allclose(
+                np.asarray(workload.params.embedder.embedding.value),
+                saved_embedding,
+            )
+            self.assertEqual(
+                workload.params.embedder.embedding.value.sharding.spec,
+                jax.sharding.PartitionSpec("fsdp", "mp"),
+            )
+            loss = workload.run_step()
+            self.assertTrue(np.isfinite(loss))
+            attempt2_embedding = np.asarray(
+                workload.params.embedder.embedding.value
+            ).copy()
+            self.assertFalse(np.allclose(attempt2_embedding, saved_embedding))
+            attempt2_grain_state = workload.data_iterator.get_state()
+            self.assertNotEqual(attempt2_grain_state, saved_grain_state)
+            workload.close()
+            simulator.mark_slice_connected(1, slice_to_devices)
+            elastic_manager._check_inactive_slices()
+            self.assertTrue(elastic_manager.can_scale_up)
+            raise manager.ScaleUpSignalError("scale up")
+          else:
+            self.assertTrue(workload.restore_from_checkpoint())
+            self.assertEqual(workload.step, 3)
+            self.assertEqual(
+                workload.data_iterator.get_state(), attempt2_grain_state
+            )
+            assert attempt2_embedding is not None
+            np.testing.assert_allclose(
+                np.asarray(workload.params.embedder.embedding.value),
+                attempt2_embedding,
+            )
+            loss = workload.run_step()
+            self.assertTrue(np.isfinite(loss))
+            return "ok"
+        finally:
+          workload.close()
+
+      self.assertEqual(run(), "ok")
+
+    self.assertEqual(
+        attempt_meshes,
+        [
+            {"dp": 2, "fsdp": 2, "mp": 2},
+            {"dp": 1, "fsdp": 2, "mp": 2},
+            {"dp": 2, "fsdp": 2, "mp": 2},
+        ],
+    )
 
 
 if __name__ == "__main__":
