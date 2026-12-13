@@ -135,6 +135,7 @@ class MetricsCollector:
     # Guarded by `self._lock`, so that a point is either buffered before
     # `close()` drains the buffer or dropped.
     self._closed = False
+    self._drained_event = threading.Event()
     for descriptor in _METRIC_DESCRIPTORS:
       self._create_metric_descriptor(**descriptor)
     self._flusher_thread = threading.Thread(
@@ -191,22 +192,24 @@ class MetricsCollector:
   def _flush_locked(self):
     """Implements `flush()`. The caller must hold `self._flush_lock`."""
     with self._lock:
-      now = time.time()
-      to_send = []
+      now = time.monotonic()
+      eligible_metrics = []
       for metric_type, queue in list(self._buffer.items()):
         if not queue:
           del self._buffer[metric_type]
           continue
-        last_time = self._last_sent_time.get(metric_type, 0)
+        last_time = self._last_sent_time.get(metric_type)
         # Add a slight cushion (10.5s) to prevent sub-second drift errors.
-        if now - last_time >= 10.5 or last_time == 0:
-          point = queue.pop(0)
-          to_send.append((metric_type, point))
-          self._last_sent_time[metric_type] = now
-          if not queue:
-            del self._buffer[metric_type]
+        if last_time is None or now - last_time >= 10.5:
+          eligible_metrics.append(metric_type)
 
-    for metric_type, point in to_send:
+    for metric_type in eligible_metrics:
+      with self._lock:
+        queue = self._buffer[metric_type]
+        point = queue.pop(0)
+        self._last_sent_time[metric_type] = now
+        if not queue:
+          del self._buffer[metric_type]
       if self._transmit(
           metric_type, point.value, point.value_type, point.metric_labels
       ):
@@ -237,19 +240,24 @@ class MetricsCollector:
     the interpreter exits.
     """
     with self._lock:
-      if self._closed:
-        return
+      already_closed = self._closed
       self._closed = True
-    atexit.unregister(self.close)
-    self._stop_event.set()
-    if self._flusher_thread is not threading.current_thread():
-      self._flusher_thread.join(timeout=_FLUSHER_JOIN_TIMEOUT_S)
-      if self._flusher_thread.is_alive():
-        _logger.warning(
-            "Metrics flusher thread did not stop within %s seconds.",
-            _FLUSHER_JOIN_TIMEOUT_S,
-        )
-    self._shutdown()
+    if already_closed:
+      self._drained_event.wait()
+      return
+    try:
+      atexit.unregister(self.close)
+      self._stop_event.set()
+      if self._flusher_thread is not threading.current_thread():
+        self._flusher_thread.join(timeout=_FLUSHER_JOIN_TIMEOUT_S)
+        if self._flusher_thread.is_alive():
+          _logger.warning(
+              "Metrics flusher thread did not stop within %s seconds.",
+              _FLUSHER_JOIN_TIMEOUT_S,
+          )
+      self._shutdown()
+    finally:
+      self._drained_event.set()
 
   def _shutdown(self):
     """Synchronously drains the final state of the queue before exiting."""
@@ -267,14 +275,16 @@ class MetricsCollector:
         if not any(self._buffer.values()):
           break
         # Wait for the window to open for at least one item
-        now = time.time()
-        min_wait = 0.0
+        now = time.monotonic()
+        waits = []
         for metric_type, queue in self._buffer.items():
           if queue:
-            last_time = self._last_sent_time.get(metric_type, 0)
-            wait_needed = 10.5 - (now - last_time)
-            if wait_needed > 0:
-              min_wait = max(min_wait, wait_needed)
+            last_time = self._last_sent_time.get(metric_type)
+            wait_needed = (
+                0.0 if last_time is None else max(0.0, 10.5 - (now - last_time))
+            )
+            waits.append(wait_needed)
+        min_wait = min(waits)
       if min_wait > 0:
         _logger.info(
             "Waiting %.1fs for Cloud Monitoring sampling window...", min_wait
