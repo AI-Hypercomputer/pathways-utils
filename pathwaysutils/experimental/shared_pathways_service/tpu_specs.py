@@ -56,6 +56,8 @@ def get_tpu_config(tpu_type: str) -> TPUConfig:
 
 def calculate_vms_per_slice(topology: str, chips_per_vm: int) -> int:
   """Calculates the number of VMs per slice based on the topology."""
+  if chips_per_vm <= 0:
+    raise ValueError(f"chips_per_vm must be positive, got {chips_per_vm}")
   try:
     dims, _ = tpu_utils.parse_topology_dimensions(topology)
     if not 2 <= len(dims) <= 3:
