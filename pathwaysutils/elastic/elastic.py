@@ -261,10 +261,10 @@ def wait_for_slices(
       poll_interval,
       timeout,
   )
-  start_time = time.time()
+  start_time = time.monotonic()
 
   while True:
-    check_start_time = time.time()
+    check_start_time = time.monotonic()
 
     _logger.debug("Checking active slices...")
     active_slice_indices = get_active_slice_indices(slice_to_devices, checker)
@@ -284,10 +284,12 @@ def wait_for_slices(
         active_slice_indices,
     )
 
-    time_to_sleep = max(0, poll_interval - (time.time() - check_start_time))
+    time_to_sleep = max(
+        0, poll_interval - (time.monotonic() - check_start_time)
+    )
 
     if timeout is not None:
-      elapsed_time = time.time() - start_time
+      elapsed_time = time.monotonic() - start_time
       if elapsed_time + time_to_sleep >= timeout:
         raise TimeoutError(
             f"Timed out waiting for {slice_count} slices. Only"
