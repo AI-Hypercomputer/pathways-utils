@@ -23,7 +23,7 @@ To release a new version (e.g. from `1.0.0` -> `2.0.0`):
 
 ## [Unreleased]
 
-## [0.1.15] - 2026-12-09
+## [0.1.15] - 2026-12-16
 ## What's Changed
 * Remove unused imports and dependencies in elastic module. by @copybara-service[bot] in https://github.com/AI-Hypercomputer/pathways-utils/pull/389
 * Update mock Pathways server image URI in isc_pathways_test to cloud-pathways. by @copybara-service[bot] in https://github.com/AI-Hypercomputer/pathways-utils/pull/387
@@ -41,6 +41,15 @@ To release a new version (e.g. from `1.0.0` -> `2.0.0`):
 * Add PathwaysJobSet.with_metrics() to export Pathways metrics. by @copybara-service[bot] in https://github.com/AI-Hypercomputer/pathways-utils/pull/406
 * Add --annotations flag to deploy_pathways_service by @copybara-service[bot] in https://github.com/AI-Hypercomputer/pathways-utils/pull/407
 * Cache static shard_map scalar psum health probes and prefetch one shard per slice. by @copybara-service[bot] in https://github.com/AI-Hypercomputer/pathways-utils/pull/412
+* Add head scheduling and worker /tmp host path flags to deploy_pathways_service by @copybara-service[bot] in https://github.com/AI-Hypercomputer/pathways-utils/pull/409
+* Fall back to shard assembly for concatenate_by_mesh_axis on JAX < 0.10.0. by @copybara-service[bot] in https://github.com/AI-Hypercomputer/pathways-utils/pull/402
+* When a worker slice exits during colocated Python execution, pending sidecar calls can fail with `CANCELLED: SidecarSession is cancelled` or `UNAVAILABLE: SidecarSession stream closed` and escape elastic retry. Temporarily match both substrings in `is_error_due_to_slice_down` until sidecar session loss surfaces as a slice-down error instead of `CANCELLED` or `UNAVAILABLE`. by @copybara-service[bot] in https://github.com/AI-Hypercomputer/pathways-utils/pull/427
+* Add generic per-slice preflight helper and step-time specialization. by @copybara-service[bot] in https://github.com/AI-Hypercomputer/pathways-utils/pull/414
+* Shared Pathways Service helpers previously split topology strings on `x` and rejected `_twisted` suffixes. by @copybara-service[bot] in https://github.com/AI-Hypercomputer/pathways-utils/pull/428
+* Reject non-positive chips_per_vm in tpu_specs.calculate_vms_per_slice. by @copybara-service[bot] in https://github.com/AI-Hypercomputer/pathways-utils/pull/424
+* Validate `slice_count` bounds in `elastic.wait_for_slices`. by @copybara-service[bot] in https://github.com/AI-Hypercomputer/pathways-utils/pull/417
+* Use `time.monotonic` in `elastic.wait_for_slices`. by @copybara-service[bot] in https://github.com/AI-Hypercomputer/pathways-utils/pull/421
+* Add metrics_regex to isc_pathways.connect() to export proxy metrics. by @copybara-service[bot] in https://github.com/AI-Hypercomputer/pathways-utils/pull/415
 
 ## [0.1.14] - 2026-11-06
 ## What's Changed
