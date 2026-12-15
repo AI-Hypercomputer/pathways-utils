@@ -129,6 +129,151 @@ class DeployPathwaysServiceTest(parameterized.TestCase):
     with self.assertRaises(ValueError):
       deploy_pathways_service.calculate_vms_per_slice("4x8x", 4)
 
+  def _dry_run_containers(self, **kwargs):
+    """Runs a dry-run deployment and returns its Pathways containers by name."""
+    captured_config = {}
+
+    def capture_yaml_dump(config, *args, **unused_kwargs):
+      del args, unused_kwargs
+      captured_config.update(config)
+      return ""
+
+    with mock.patch.object(
+        deploy_pathways_service.yaml, "dump", side_effect=capture_yaml_dump
+    ):
+      deploy_pathways_service.run_deployment(
+          tpu_type="v5e",
+          topology="2x2",
+          num_slices=2,
+          jobset_name="test-jobset",
+          gcs_bucket="gs://test-bucket",
+          server_image="server-image",
+          sidecar_image=None,
+          dry_run=True,
+          **kwargs,
+      )
+    containers = {}
+    for job in captured_config["spec"]["replicatedJobs"]:
+      pod_spec = job["template"]["spec"]["template"]["spec"]
+      for container in pod_spec.get("containers", []) + pod_spec.get(
+          "initContainers", []
+      ):
+        if container["name"].startswith("pathways-"):
+          containers[container["name"]] = container
+    return containers
+
+  def test_run_deployment_without_metrics_regex_exports_no_metrics(self):
+    containers = self._dry_run_containers()
+
+    self.assertCountEqual(containers, ["pathways-rm", "pathways-worker"])
+    for container in containers.values():
+      self.assertEmpty([
+          arg
+          for arg in container.get("args") or []
+          if arg.startswith("--metrics_regex")
+      ])
+      self.assertEmpty([
+          var
+          for var in container.get("env") or []
+          if var["name"].startswith("OTEL_")
+      ])
+
+  def test_run_deployment_with_metrics_regex_exports_metrics(self):
+    containers = self._dry_run_containers(metrics_regex="compilation|errors")
+
+    self.assertCountEqual(containers, ["pathways-rm", "pathways-worker"])
+    for name, container in containers.items():
+      self.assertEqual(
+          [
+              arg
+              for arg in container["args"]
+              if arg.startswith("--metrics_regex")
+          ],
+          ["--metrics_regex=compilation|errors"],
+      )
+      env = {var["name"]: var for var in container["env"]}
+      self.assertEqual(env["OTEL_SERVICE_NAME"]["value"], name)
+      self.assertEqual(
+          env["OTEL_RESOURCE_ATTRIBUTES"]["value"],
+          "k8s.pod.name=$(K8S_POD_NAME),k8s.pod.uid=$(K8S_POD_UID)",
+      )
+      self.assertNotIn("OTEL_EXPORTER_OTLP_ENDPOINT", env)
+
+  def test_run_deployment_with_metrics_endpoint(self):
+    containers = self._dry_run_containers(
+        metrics_regex=".", metrics_endpoint="http://my-collector.monitoring:4317"
+    )
+
+    for container in containers.values():
+      env = {var["name"]: var for var in container["env"]}
+      self.assertEqual(
+          env["OTEL_EXPORTER_OTLP_ENDPOINT"]["value"],
+          "http://my-collector.monitoring:4317",
+      )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="endpoint_without_regex",
+          metrics_regex=None,
+          metrics_endpoint="http://my-collector.monitoring:4317",
+          expected_regex="metrics_endpoint requires metrics_regex",
+      ),
+      dict(
+          testcase_name="empty_regex",
+          metrics_regex="",
+          metrics_endpoint=None,
+          expected_regex="metrics_regex must not be empty",
+      ),
+      dict(
+          testcase_name="non_http_endpoint",
+          metrics_regex=".",
+          metrics_endpoint="my-collector.monitoring:4317",
+          expected_regex="endpoint must be an http:// or https:// URL",
+      ),
+  )
+  def test_run_deployment_invalid_metrics_options_raises(
+      self, metrics_regex, metrics_endpoint, expected_regex
+  ):
+    mock_deploy = mock.MagicMock()
+
+    with self.assertRaisesRegex(ValueError, expected_regex):
+      deploy_pathways_service.run_deployment(
+          tpu_type="v5e",
+          topology="2x2",
+          num_slices=1,
+          jobset_name="test-jobset",
+          gcs_bucket="gs://test-bucket",
+          server_image="server-image",
+          sidecar_image=None,
+          dry_run=False,
+          deploy_func=mock_deploy,
+          metrics_regex=metrics_regex,
+          metrics_endpoint=metrics_endpoint,
+      )
+    mock_deploy.assert_not_called()
+
+  @mock.patch.object(deploy_pathways_service, "run_deployment", autospec=True)
+  def test_main_passes_metrics_flags(self, mock_run_deployment):
+    with flagsaver.as_parsed(
+        metrics_regex=".",
+        metrics_endpoint="http://my-collector.monitoring:4317",
+    ):
+      deploy_pathways_service.main(["deploy_pathways_service"])
+
+    kwargs = mock_run_deployment.call_args.kwargs
+    self.assertEqual(kwargs["metrics_regex"], ".")
+    self.assertEqual(
+        kwargs["metrics_endpoint"], "http://my-collector.monitoring:4317"
+    )
+
+  @mock.patch.object(deploy_pathways_service, "run_deployment", autospec=True)
+  def test_main_exports_no_metrics_by_default(self, mock_run_deployment):
+    deploy_pathways_service.main(["deploy_pathways_service"])
+
+    kwargs = mock_run_deployment.call_args.kwargs
+    self.assertIsNone(kwargs["metrics_regex"])
+    self.assertIsNone(kwargs["metrics_endpoint"])
+
   def test_calculate_vms_per_slice_not_divisible(self):
     with self.assertRaises(ValueError):
       deploy_pathways_service.calculate_vms_per_slice("4x8", 5)
