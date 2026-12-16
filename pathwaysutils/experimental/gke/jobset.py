@@ -1524,8 +1524,8 @@ class PathwaysJobSet:
     identify where the metrics come from: `OTEL_SERVICE_NAME` to the container
     name, and `OTEL_RESOURCE_ATTRIBUTES` to the pod name and UID, through
     `K8S_POD_NAME` and `K8S_POD_UID`. Replaces previous values of the flag and
-    of these variables. Requires Pathways images built on or after 2026-12-04
-    (e.g., `latest`, or a dated tag from `20261204` on).
+    of these variables. Requires Pathways images built on or after 2026-12-08
+    (e.g., `latest`, or a dated tag from `20261208` on).
 
     Args:
       metrics_regex: RE2 regular expression that selects the metrics to export
