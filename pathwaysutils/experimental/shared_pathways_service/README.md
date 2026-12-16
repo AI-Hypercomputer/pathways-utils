@@ -36,6 +36,12 @@ pass `--head_node_selector` and `--head_tolerations`, e.g.
 `--head_node_selector=cloud.google.com/gke-nodepool=cpu-user-pool --head_tolerations=cpu-user-pool=true:NoSchedule`.
 Workers mount the host's `/tmp` by default; to override, pass `--worker_tmp_host_path=/tmp/workspace`.
 
+To export the Pathways metrics of the resource manager and workers, pass
+`--metrics_regex` with an RE2 regular expression that selects them (e.g.,
+`--metrics_regex=.` for all of them). They push the metrics to the OpenTelemetry
+collector in the cluster, or to `--metrics_endpoint` if set. The service has no
+proxy: each client deploys its own.
+
 ### 3. Verify that the pods created in [Step#2](#2-deploy-the-pathways-head-pod) are running
 
 Verify that the Shared Pathways Service components are started, specifically the Pathways resource manager (RM) and

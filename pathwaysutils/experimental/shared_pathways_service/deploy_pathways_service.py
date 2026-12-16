@@ -94,6 +94,21 @@ _WORKER_TMP_HOST_PATH = flags.DEFINE_string(
     " the containers). Use this when the cluster restricts hostPath volumes,"
     " e.g. '/tmp/workspace'.",
 )
+_METRICS_REGEX = flags.DEFINE_string(
+    "metrics_regex",
+    None,
+    "If set, the Pathways resource manager and workers export the Pathways"
+    " metrics whose names contain a match of this RE2 regular expression"
+    " (e.g. '.' for all of them) to the OpenTelemetry collector in the"
+    " cluster, like PathwaysJobSet.with_metrics. Requires Pathways images"
+    " built on or after 2026-12-04.",
+)
+_METRICS_ENDPOINT = flags.DEFINE_string(
+    "metrics_endpoint",
+    None,
+    "Optional OTLP endpoint of another collector, an http:// or https:// URL"
+    " (e.g. 'http://my-collector.monitoring:4317'). Requires --metrics_regex.",
+)
 _SHARED_TMP_VOLUME_NAME = "shared-tmp"
 # Kubernetes annotation keys are qualified names: an optional DNS subdomain
 # prefix followed by '/' and a name of at most 63 characters.
@@ -384,8 +399,39 @@ def run_deployment(
     head_node_selector: Sequence[str] = (),
     head_tolerations: Sequence[str] = (),
     worker_tmp_host_path: str = _DEFAULT_WORKER_TMP_HOST_PATH,
+    metrics_regex: str | None = None,
+    metrics_endpoint: str | None = None,
 ) -> None:
-  """Executes the deployment logic."""
+  """Executes the deployment logic.
+
+  Args:
+    tpu_type: The TPU type (e.g. "v5e").
+    topology: The TPU topology of each slice (e.g. "4x8").
+    num_slices: The number of TPU slices.
+    jobset_name: The name of the JobSet.
+    gcs_bucket: The GCS bucket for scratch space.
+    server_image: The Pathways server image.
+    sidecar_image: The colocated Python sidecar image, or None to deploy the
+      service without the sidecar.
+    dry_run: If true, only logs the JobSet without deploying it.
+    deploy_func: Deploys the JobSet, as a dict.
+    max_restarts: The maximum number of times the JobSet is recreated.
+    annotations: Annotations to set on the JobSet.
+    head_node_selector: 'key=value' node labels for the head pod.
+    head_tolerations: 'key[=value]:Effect' tolerations for the head pod.
+    worker_tmp_host_path: Host path backing the workers' 'shared-tmp' volume.
+    metrics_regex: If set, the resource manager and workers export the Pathways
+      metrics that match this RE2 regular expression (e.g. "." for all of
+      them), through `PathwaysJobSet.with_metrics`.
+    metrics_endpoint: Optional OTLP endpoint of another collector, an
+      `http://` or `https://` URL. Requires `metrics_regex`.
+
+  Raises:
+    ValueError: If `metrics_endpoint` is set without `metrics_regex`, or if
+      `PathwaysJobSet.with_metrics` rejects them.
+  """
+  if metrics_endpoint is not None and metrics_regex is None:
+    raise ValueError("metrics_endpoint requires metrics_regex to be set.")
   annotations = dict(annotations) if annotations else {}
   if annotations:
     _logger.info("Setting JobSet annotations: %s", annotations)
@@ -419,6 +465,10 @@ def run_deployment(
         "No sidecar image is set. Deploying the service without the colocated"
         " Python sidecar."
     )
+
+  if metrics_regex is not None:
+    # The service has no proxy: each client deploys its own.
+    pw_jobset.with_metrics(metrics_regex, endpoint=metrics_endpoint)
 
   jobset_config = pw_jobset.to_dict()
 
@@ -492,6 +542,8 @@ def main(argv: Sequence[str]) -> None:
         head_node_selector=_HEAD_NODE_SELECTOR.value,
         head_tolerations=_HEAD_TOLERATIONS.value,
         worker_tmp_host_path=_WORKER_TMP_HOST_PATH.value,
+        metrics_regex=_METRICS_REGEX.value,
+        metrics_endpoint=_METRICS_ENDPOINT.value,
     )
   except ValueError as e:
     _logger.exception("Error: %s", e)
