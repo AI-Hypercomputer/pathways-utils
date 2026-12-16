@@ -25,6 +25,8 @@ import sys
 import threading
 import traceback
 
+from pathwaysutils import timer
+
 
 _logger = logging.getLogger(__name__)
 
@@ -62,29 +64,28 @@ def watchdog(
   Yields:
     None
   """
-  event = threading.Event()
+  count = 0
 
   def handler():
-    count = 0
-    while not event.wait(timeout):
-      _logger.debug(
-          "'%s' watchdog thread stack dump every %s seconds. Count: %s",
-          name,
-          timeout,
-          count,
-      )
-      try:
-        for thread in threading.enumerate():
-          try:
-            _log_thread_stack(thread)
-          except Exception:  # pylint: disable=broad-exception-caught
-            _logger.debug("Error print traceback for thread: %s", thread.ident)
-      finally:
-        if not repeat:
-          _logger.critical("Timeout from watchdog '%s'", name)
-          os.abort()
+    nonlocal count
+    _logger.debug(
+        "'%s' watchdog thread stack dump every %s seconds. Count: %s",
+        name,
+        timeout,
+        count,
+    )
+    try:
+      for thread in threading.enumerate():
+        try:
+          _log_thread_stack(thread)
+        except Exception:  # pylint: disable=broad-exception-caught
+          _logger.debug("Error print traceback for thread: %s", thread.ident)
+    finally:
+      if not repeat:
+        _logger.critical("Timeout from watchdog '%s'", name)
+        os.abort()
 
-      count += 1
+    count += 1
 
   _logger.debug(
       "Registering '%s' watchdog with timeout %s seconds and repeat=%s",
@@ -92,11 +93,13 @@ def watchdog(
       timeout,
       repeat,
   )
-  watchdog_thread = threading.Thread(target=handler, name=name)
-  watchdog_thread.start()
+  entered = False
   try:
-    yield
+    with timer.timer(
+        name=name, timeout=timeout, callback=handler, repeat=repeat
+    ):
+      entered = True
+      yield
   finally:
-    event.set()
-    watchdog_thread.join()
-    _logger.debug("Deregistering '%s' watchdog", name)
+    if entered:
+      _logger.debug("Deregistering '%s' watchdog", name)
