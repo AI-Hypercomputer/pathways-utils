@@ -321,6 +321,206 @@ class ValidatorsTest(parameterized.TestCase):
     with self.assertRaisesRegex(flags.ValidationError, expected_regex):
       validators.validate_xla_flags(xla_flags)
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="disabled", metrics_regex=None, metrics_endpoint=None
+      ),
+      dict(
+          testcase_name="regex_only", metrics_regex=".", metrics_endpoint=None
+      ),
+      dict(
+          testcase_name="regex_with_escaped_control_characters",
+          metrics_regex=r"a\n\x00b",
+          metrics_endpoint=None,
+      ),
+      dict(
+          testcase_name="http_endpoint",
+          metrics_regex="compilation|errors",
+          metrics_endpoint="http://my-collector.monitoring:4317",
+      ),
+      dict(
+          testcase_name="https_endpoint",
+          metrics_regex=".",
+          metrics_endpoint="HTTPS://my-collector.monitoring:4317",
+      ),
+      dict(
+          testcase_name="ipv6_endpoint",
+          metrics_regex=".",
+          metrics_endpoint="http://[::1]:4317",
+      ),
+  )
+  def test_validate_metrics_options_success(
+      self, metrics_regex, metrics_endpoint
+  ):
+    validators.validate_metrics_options(metrics_regex, metrics_endpoint)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="endpoint_without_scheme",
+          metrics_regex=".",
+          metrics_endpoint="my-collector.monitoring:4317",
+      ),
+      dict(
+          testcase_name="endpoint_with_other_scheme",
+          metrics_regex=".",
+          metrics_endpoint="grpc://my-collector.monitoring:4317",
+      ),
+      dict(
+          testcase_name="endpoint_without_host",
+          metrics_regex=".",
+          metrics_endpoint="http://",
+      ),
+      dict(
+          testcase_name="endpoint_with_port_only",
+          metrics_regex=".",
+          metrics_endpoint="http://:4317",
+      ),
+      dict(
+          testcase_name="endpoint_with_userinfo_only",
+          metrics_regex=".",
+          metrics_endpoint="http://user@",
+      ),
+      dict(
+          testcase_name="endpoint_with_userinfo",
+          metrics_regex=".",
+          metrics_endpoint="http://user:password@my-collector.monitoring:4317",
+      ),
+      dict(
+          testcase_name="endpoint_with_username",
+          metrics_regex=".",
+          metrics_endpoint="http://user@my-collector.monitoring:4317",
+      ),
+      dict(
+          testcase_name="endpoint_with_empty_userinfo",
+          metrics_regex=".",
+          metrics_endpoint="http://@my-collector.monitoring:4317",
+      ),
+      dict(
+          testcase_name="endpoint_with_out_of_range_port",
+          metrics_regex=".",
+          metrics_endpoint="http://my-collector.monitoring:99999",
+      ),
+      dict(
+          testcase_name="endpoint_with_non_numeric_port",
+          metrics_regex=".",
+          metrics_endpoint="http://my-collector.monitoring:abc",
+      ),
+      dict(
+          testcase_name="endpoint_with_space",
+          metrics_regex=".",
+          metrics_endpoint="http://my-collector monitoring:4317",
+      ),
+      dict(
+          testcase_name="endpoint_with_newline",
+          metrics_regex=".",
+          metrics_endpoint="http://my-collector.monitoring:4317\n- x",
+      ),
+      dict(
+          testcase_name="endpoint_with_carriage_return",
+          metrics_regex=".",
+          metrics_endpoint="http://my-collector.monitoring:4317\r",
+      ),
+      dict(
+          testcase_name="endpoint_with_line_separator",
+          metrics_regex=".",
+          metrics_endpoint="http://my-collector.monitoring:4317\u2028",
+      ),
+      dict(
+          testcase_name="endpoint_with_control_character",
+          metrics_regex=".",
+          metrics_endpoint="http://my-collector.monitoring:4317\x85",
+      ),
+      dict(
+          testcase_name="endpoint_with_non_ascii_host",
+          metrics_regex=".",
+          metrics_endpoint="http://collector\u00e9.monitoring:4317",
+      ),
+      dict(
+          testcase_name="endpoint_with_non_bmp_character",
+          metrics_regex=".",
+          metrics_endpoint="http://collector.monitoring:4317/\U0001f600",
+      ),
+      dict(
+          testcase_name="endpoint_with_invalid_ipv6_host",
+          metrics_regex=".",
+          metrics_endpoint="http://[::1:4317",
+      ),
+      dict(
+          testcase_name="endpoint_with_empty_port",
+          metrics_regex=".",
+          metrics_endpoint="http://my-collector.monitoring:",
+      ),
+      dict(
+          testcase_name="endpoint_with_empty_port_and_path",
+          metrics_regex=".",
+          metrics_endpoint="http://my-collector.monitoring:/v1",
+      ),
+      dict(
+          testcase_name="ipv6_endpoint_with_empty_port",
+          metrics_regex=".",
+          metrics_endpoint="http://[::1]:",
+      ),
+  )
+  def test_validate_metrics_options_invalid_endpoint(
+      self, metrics_regex, metrics_endpoint
+  ):
+    with self.assertRaisesRegex(
+        ValueError, "metrics_endpoint must be an http:// or https:// URL"
+    ):
+      validators.validate_metrics_options(metrics_regex, metrics_endpoint)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="empty_regex",
+          metrics_regex="",
+          metrics_endpoint=None,
+          expected_regex="metrics_regex must not be empty.",
+      ),
+      dict(
+          testcase_name="non_ascii_regex",
+          metrics_regex="compilation|\u00e9",
+          metrics_endpoint=None,
+          expected_regex=(
+              "metrics_regex must only contain printable ASCII characters"
+          ),
+      ),
+      dict(
+          testcase_name="non_bmp_regex",
+          metrics_regex="\U0001f600",
+          metrics_endpoint=None,
+          expected_regex=(
+              "metrics_regex must only contain printable ASCII characters"
+          ),
+      ),
+      dict(
+          testcase_name="newline_regex",
+          metrics_regex="compilation\n---",
+          metrics_endpoint=None,
+          expected_regex=(
+              "metrics_regex must only contain printable ASCII characters"
+          ),
+      ),
+      dict(
+          testcase_name="nul_regex",
+          metrics_regex="compilation\x00",
+          metrics_endpoint=None,
+          expected_regex=(
+              "metrics_regex must only contain printable ASCII characters"
+          ),
+      ),
+      dict(
+          testcase_name="endpoint_without_regex",
+          metrics_regex=None,
+          metrics_endpoint="http://my-collector.monitoring:4317",
+          expected_regex="metrics_endpoint requires metrics_regex to be set.",
+      ),
+  )
+  def test_validate_metrics_options_failure(
+      self, metrics_regex, metrics_endpoint, expected_regex
+  ):
+    with self.assertRaisesRegex(ValueError, expected_regex):
+      validators.validate_metrics_options(metrics_regex, metrics_endpoint)
+
   def test_validate_sidecar_image_versions_success(self):
     mock_sys_info = mock.Mock()
     mock_sys_info.major = 3

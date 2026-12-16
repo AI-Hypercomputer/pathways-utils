@@ -7,6 +7,8 @@ import logging
 import re
 import sys
 from typing import Any
+import urllib.parse
+
 from absl import flags
 from pathwaysutils import tpu_utils
 
@@ -135,6 +137,69 @@ def validate_xla_flags(xla_flags: Iterable[str] | None) -> None:
       raise flags.ValidationError(
           f"XLA flag '{flag}' must start with '--xla_'."
       )
+
+
+def validate_metrics_options(
+    metrics_regex: str | None, metrics_endpoint: str | None
+) -> None:
+  """Validates the options for exporting Pathways metrics from the proxy.
+
+  Args:
+    metrics_regex: RE2 regular expression that selects the metrics to export,
+      or None to not export metrics.
+    metrics_endpoint: Optional OTLP endpoint of the collector to export the
+      metrics to.
+
+  Raises:
+    ValueError: If `metrics_regex` is empty or has characters that aren't
+      printable ASCII, `metrics_endpoint` is given without `metrics_regex`,
+      or `metrics_endpoint` is not an `http://` or `https://` URL with a
+      host, without userinfo, without an empty port, and with only printable,
+      non-whitespace ASCII characters.
+  """
+  # Pathways metric names are ASCII, and hosts can be written in ASCII
+  # (Punycode), so the options must be ASCII. This also keeps code points above
+  # U+FFFF out of the proxy YAML, where JSON escapes them as surrogate pairs.
+  if metrics_regex is None:
+    if metrics_endpoint is not None:
+      raise ValueError("metrics_endpoint requires metrics_regex to be set.")
+    return
+  if not metrics_regex:
+    raise ValueError("metrics_regex must not be empty.")
+  # Container args can't carry NUL, and RE2 matches control characters with
+  # backslash escapes (e.g., `\n`), so the regex needs no raw ones.
+  if not metrics_regex.isascii() or not metrics_regex.isprintable():
+    raise ValueError(
+        "metrics_regex must only contain printable ASCII characters (got"
+        f" {metrics_regex!r})."
+    )
+  if metrics_endpoint is None:
+    return
+  invalid_endpoint_error = ValueError(
+      "metrics_endpoint must be an http:// or https:// URL with a host,"
+      " without userinfo, without an empty port, and with only printable,"
+      f" non-whitespace ASCII characters (got {metrics_endpoint!r})."
+  )
+  if not metrics_endpoint.isascii() or any(
+      c.isspace() or not c.isprintable() for c in metrics_endpoint
+  ):
+    raise invalid_endpoint_error
+  try:
+    url = urllib.parse.urlsplit(metrics_endpoint)
+    _ = url.port
+  except ValueError as e:
+    raise invalid_endpoint_error from e
+  if (
+      url.scheme.lower() not in ("http", "https")
+      or not url.hostname
+      or url.username is not None
+      or url.password is not None
+      # The proxy takes any colon after the host as a port, so
+      # `http://collector:` would make it dial `collector:` instead of
+      # defaulting to port 80 or 443. urlsplit returns no port for it.
+      or url.netloc.endswith(":")
+  ):
+    raise invalid_endpoint_error
 
 
 def format_sidecar_versions(
