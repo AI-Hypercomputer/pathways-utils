@@ -95,6 +95,32 @@ _WORKER_TMP_HOST_PATH = flags.DEFINE_string(
     " e.g. '/tmp/workspace'.",
 )
 _SHARED_TMP_VOLUME_NAME = "shared-tmp"
+_RM_ENV = flags.DEFINE_multi_string(
+    "rm_env",
+    [],
+    "Environment variable to set on the Pathways resource manager container,"
+    " in the form NAME=VALUE. Repeat the flag to set multiple variables. A"
+    " variable replaces the container's default with the same name. For"
+    " example: --rm_env=TF_CPP_MIN_LOG_LEVEL=0",
+)
+_WORKER_ENV = flags.DEFINE_multi_string(
+    "worker_env",
+    [],
+    "Environment variable to set on the Pathways worker containers, in the"
+    " form NAME=VALUE. Repeat the flag to set multiple variables. A variable"
+    " replaces the container's default with the same name. For example:"
+    " --worker_env=TPU_MIN_LOG_LEVEL=0",
+)
+_SIDECAR_ENV = flags.DEFINE_multi_string(
+    "sidecar_env",
+    [],
+    "Environment variable to set on the colocated Python sidecar containers,"
+    " in the form NAME=VALUE. Repeat the flag to set multiple variables."
+    " Requires --sidecar_image. A variable replaces the sidecar's default with"
+    " the same name.",
+)
+# Kubernetes environment variable names.
+_ENV_NAME_RE = re.compile(r"[-._a-zA-Z][-._a-zA-Z0-9]*")
 # Kubernetes annotation keys are qualified names: an optional DNS subdomain
 # prefix followed by '/' and a name of at most 63 characters.
 _ANNOTATION_KEY_NAME_RE = re.compile(
@@ -314,13 +340,57 @@ def deploy_jobset(jobset_yaml: dict[str, Any]) -> None:
     raise
 
 
-def _add_sidecar(pw_jobset: jobset.PathwaysJobSet, sidecar_image: str) -> None:
+def _add_sidecar(
+    pw_jobset: jobset.PathwaysJobSet,
+    sidecar_image: str,
+    sidecar_env: Mapping[str, str] | None = None,
+) -> None:
   """Adds the colocated Python sidecar to the workers."""
   pw_jobset.add_colocated_python(
       image=sidecar_image,
       shm_mount_path=_SIDECAR_SHM_DIR,
-      env=_SIDECAR_DEBUG_ENV,
+      env={**_SIDECAR_DEBUG_ENV, **(sidecar_env or {})},
   )
+
+
+def parse_env(env: Sequence[str]) -> dict[str, str]:
+  """Parses NAME=VALUE strings into a dict of environment variables.
+
+  Args:
+    env: Strings of the form NAME=VALUE. The string is split at the first '=',
+      so the value may itself contain '='.
+
+  Returns:
+    A dict mapping variable names to values.
+
+  Raises:
+    ValueError: An entry is malformed, has an invalid name, or repeats a name.
+  """
+  parsed = {}
+  for entry in env:
+    name, sep, value = entry.partition("=")
+    if not sep:
+      raise ValueError(
+          f"Invalid environment variable {entry!r}: expected NAME=VALUE."
+      )
+    if not _ENV_NAME_RE.fullmatch(name):
+      raise ValueError(
+          f"Invalid environment variable name {name!r}: it must contain only"
+          " alphanumerics, '-', '_' or '.', and not start with a digit."
+      )
+    if name in parsed:
+      raise ValueError(
+          f"Environment variable {name!r} is specified more than once."
+      )
+    parsed[name] = value
+  return parsed
+
+
+def _container_kwargs(
+    env: Mapping[str, str] | None,
+) -> dict[str, Any] | None:
+  """Returns PathwaysJobSet container kwargs that set `env`, or None."""
+  return {"env": dict(env)} if env else None
 
 
 def _validate_annotation_key(key: str) -> None:
@@ -384,8 +454,13 @@ def run_deployment(
     head_node_selector: Sequence[str] = (),
     head_tolerations: Sequence[str] = (),
     worker_tmp_host_path: str = _DEFAULT_WORKER_TMP_HOST_PATH,
+    rm_env: Mapping[str, str] | None = None,
+    worker_env: Mapping[str, str] | None = None,
+    sidecar_env: Mapping[str, str] | None = None,
 ) -> None:
   """Executes the deployment logic."""
+  if sidecar_env and not sidecar_image:
+    raise ValueError("sidecar_env requires sidecar_image.")
   annotations = dict(annotations) if annotations else {}
   if annotations:
     _logger.info("Setting JobSet annotations: %s", annotations)
@@ -410,10 +485,12 @@ def run_deployment(
           head_node_selector, head_tolerations
       ),
       worker_pod_spec_kwargs=build_worker_pod_spec_kwargs(worker_tmp_host_path),
+      rm_container_kwargs=_container_kwargs(rm_env),
+      worker_container_kwargs=_container_kwargs(worker_env),
   )
 
   if sidecar_image:
-    _add_sidecar(pw_jobset, sidecar_image)
+    _add_sidecar(pw_jobset, sidecar_image, sidecar_env)
   else:
     _logger.info(
         "No sidecar image is set. Deploying the service without the colocated"
@@ -492,6 +569,9 @@ def main(argv: Sequence[str]) -> None:
         head_node_selector=_HEAD_NODE_SELECTOR.value,
         head_tolerations=_HEAD_TOLERATIONS.value,
         worker_tmp_host_path=_WORKER_TMP_HOST_PATH.value,
+        rm_env=parse_env(_RM_ENV.value),
+        worker_env=parse_env(_WORKER_ENV.value),
+        sidecar_env=parse_env(_SIDECAR_ENV.value),
     )
   except ValueError as e:
     _logger.exception("Error: %s", e)

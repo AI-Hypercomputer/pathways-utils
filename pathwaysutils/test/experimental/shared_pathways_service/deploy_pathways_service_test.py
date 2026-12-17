@@ -169,6 +169,8 @@ class DeployPathwaysServiceTest(parameterized.TestCase):
         annotations={},
         head_pod_spec_kwargs=None,
         worker_pod_spec_kwargs=None,
+        rm_container_kwargs=None,
+        worker_container_kwargs=None,
     )
 
     # Verify colocated python was added with correct image, SHM path, and
@@ -325,6 +327,7 @@ class DeployPathwaysServiceTest(parameterized.TestCase):
       )
 
   def _run_dry_run_deployment(self, **kwargs):
+    kwargs.setdefault("sidecar_image", None)
     captured_config = {}
 
     def capture_yaml_dump(config, *args, **unused_kwargs):
@@ -342,7 +345,6 @@ class DeployPathwaysServiceTest(parameterized.TestCase):
           jobset_name="test-jobset",
           gcs_bucket="gs://test-bucket",
           server_image="server-image",
-          sidecar_image=None,
           dry_run=True,
           **kwargs,
       )
@@ -367,6 +369,107 @@ class DeployPathwaysServiceTest(parameterized.TestCase):
     captured_config = self._run_dry_run_deployment(**kwargs)
 
     self.assertNotIn("annotations", captured_config["metadata"])
+
+  @parameterized.named_parameters(
+      dict(testcase_name="empty", env=[], expected={}),
+      dict(
+          testcase_name="single",
+          env=["TPU_MIN_LOG_LEVEL=0"],
+          expected={"TPU_MIN_LOG_LEVEL": "0"},
+      ),
+      dict(
+          testcase_name="value_with_equals_and_commas",
+          env=["LIBTPU_INIT_ARGS=--a=1,--b=2"],
+          expected={"LIBTPU_INIT_ARGS": "--a=1,--b=2"},
+      ),
+      dict(testcase_name="empty_value", env=["FOO="], expected={"FOO": ""}),
+      dict(
+          testcase_name="dots_and_dashes",
+          env=["my.var-1=x"],
+          expected={"my.var-1": "x"},
+      ),
+  )
+  def test_parse_env_valid(self, env, expected):
+    self.assertEqual(deploy_pathways_service.parse_env(env), expected)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="missing_equals", entry="FOO"),
+      dict(testcase_name="empty_name", entry="=value"),
+      dict(testcase_name="leading_digit", entry="1FOO=value"),
+      dict(testcase_name="space_in_name", entry="FOO BAR=value"),
+  )
+  def test_parse_env_invalid(self, entry):
+    with self.assertRaises(ValueError):
+      deploy_pathways_service.parse_env([entry])
+
+  def test_parse_env_duplicate_name_raises(self):
+    with self.assertRaisesRegex(ValueError, "more than once"):
+      deploy_pathways_service.parse_env(["FOO=1", "FOO=2"])
+
+  def _container_env(self, config, replicated_job_name, container_name):
+    job = next(
+        j
+        for j in config["spec"]["replicatedJobs"]
+        if j["name"] == replicated_job_name
+    )
+    pod_spec = job["template"]["spec"]["template"]["spec"]
+    containers = pod_spec.get("containers", []) + pod_spec.get(
+        "initContainers", []
+    )
+    container = next(c for c in containers if c["name"] == container_name)
+    return {e["name"]: e.get("value") for e in container.get("env", [])}
+
+  def test_run_deployment_sets_rm_and_worker_env(self):
+    captured_config = self._run_dry_run_deployment(
+        rm_env={"GCE_METADATA_ROOT": "[::1]:18081"},
+        worker_env={"TPU_MIN_LOG_LEVEL": "2", "MY_VAR": "x"},
+    )
+
+    rm_env = self._container_env(
+        captured_config, "pathways-head", "pathways-rm"
+    )
+    self.assertEqual(rm_env["GCE_METADATA_ROOT"], "[::1]:18081")
+    worker_env = self._container_env(
+        captured_config, "pathways-worker", "pathways-worker"
+    )
+    # A user variable replaces the default with the same name.
+    self.assertEqual(worker_env["TPU_MIN_LOG_LEVEL"], "2")
+    self.assertEqual(worker_env["MY_VAR"], "x")
+    # Other defaults are kept.
+    self.assertIn("MEGASCALE_SLICE_ID", worker_env)
+
+  def test_run_deployment_sets_sidecar_env(self):
+    captured_config = self._run_dry_run_deployment(
+        sidecar_image="sidecar-image",
+        sidecar_env={"LOGLEVEL": "INFO", "MY_VAR": "x"},
+    )
+
+    sidecar_env = self._container_env(
+        captured_config, "pathways-worker", "colocated-python-sidecar"
+    )
+    self.assertEqual(sidecar_env["LOGLEVEL"], "INFO")
+    self.assertEqual(sidecar_env["MY_VAR"], "x")
+    # Other debug defaults are kept.
+    self.assertEqual(sidecar_env["PYTHONUNBUFFERED"], "1")
+
+  def test_run_deployment_sidecar_env_without_sidecar_raises(self):
+    with self.assertRaisesRegex(ValueError, "sidecar_env requires"):
+      self._run_dry_run_deployment(sidecar_env={"FOO": "1"})
+
+  @mock.patch.object(deploy_pathways_service, "run_deployment", autospec=True)
+  def test_main_passes_env(self, mock_run_deployment):
+    with flagsaver.as_parsed(
+        rm_env=["A=1", "B=x=y"],
+        worker_env=["C=2"],
+        sidecar_image="sidecar-image",
+        sidecar_env=["D=3"],
+    ):
+      deploy_pathways_service.main(["deploy_pathways_service"])
+
+    kwargs = mock_run_deployment.call_args.kwargs
+    self.assertEqual(kwargs["rm_env"], {"A": "1", "B": "x=y"})
+    self.assertEqual(kwargs["worker_env"], {"C": "2"})
+    self.assertEqual(kwargs["sidecar_env"], {"D": "3"})
 
   @mock.patch.object(gke_utils, "get_current_cluster_and_project")
   def test_run_deployment_worker_backoff_limit(self, mock_detect):

@@ -36,6 +36,12 @@ pass `--head_node_selector` and `--head_tolerations`, e.g.
 `--head_node_selector=cloud.google.com/gke-nodepool=cpu-user-pool --head_tolerations=cpu-user-pool=true:NoSchedule`.
 Workers mount the host's `/tmp` by default; to override, pass `--worker_tmp_host_path=/tmp/workspace`.
 
+To set environment variables on the Pathways containers (for example, to raise
+log verbosity while debugging), repeat `--rm_env`, `--worker_env`, or
+`--sidecar_env` (with `--sidecar_image`) as `NAME=VALUE`, e.g.
+`--worker_env=TPU_MIN_LOG_LEVEL=0`. A variable replaces the container's default
+with the same name. Values are stored in the JobSet spec, so don't pass secrets.
+
 ### 3. Verify that the pods created in [Step#2](#2-deploy-the-pathways-head-pod) are running
 
 Verify that the Shared Pathways Service components are started, specifically the Pathways resource manager (RM) and
