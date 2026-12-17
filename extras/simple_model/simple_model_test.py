@@ -254,7 +254,7 @@ class SimpleModelTest(absltest.TestCase):
       workload.run_step()
 
     # Early return when snapshotter is None
-    workload.restore_from_snapshot()
+    self.assertFalse(workload.restore_from_snapshot())
 
     with mock.patch.object(
         workload_lib.ocp.v1.training.pathways, "Snapshotter"
@@ -340,10 +340,16 @@ class SimpleModelTest(absltest.TestCase):
           "step": 2,
           "grain_state": real_grain_st,
       }
-      workload.restore_from_snapshot()
+      self.assertTrue(workload.restore_from_snapshot())
       mock_snapshotter.load.assert_called_once()
       self.assertEqual(workload.step, 2)
       self.assertEqual(workload.data_iterator.get_state(), real_grain_st)
+
+      mock_snapshotter.load.return_value = None
+      with self.assertLogs(workload_lib.__name__, level="WARNING") as logs:
+        self.assertFalse(workload.restore_from_snapshot())
+      self.assertTrue(any("skipping restore" in msg for msg in logs.output))
+      self.assertEqual(workload.step, 2)
     finally:
       workload.close()
 

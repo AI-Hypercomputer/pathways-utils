@@ -183,22 +183,32 @@ class Workload:
     self.step += 1
     return loss_val
 
-  def restore_from_snapshot(self) -> None:
-    """Restores parameters and iterator state from the latest in-memory snapshot."""
+  def restore_from_snapshot(self) -> bool:
+    """Restores parameters and iterator state from the latest snapshot.
+
+    Returns:
+      True if a snapshot payload was restored, False otherwise.
+    """
     if not self.snapshotter or not self.artifacts or not self.data_iterator:
-      return
+      return False
     self.snapshotter.join()
     payload = self.snapshotter.load({
         "params": self.artifacts.abstract_params,
         "step": self.step,
         "grain_state": self.data_iterator.get_state(),
     })
+    if payload is None:
+      _logger.warning(
+          "No in-memory snapshot payload was restored; skipping restore."
+      )
+      return False
     self.params = payload["params"]
     if "step" in payload:
       self.step = int(payload["step"])
     if "grain_state" in payload:
       self.data_iterator.set_state(payload["grain_state"])
     _logger.info("Restored state from in-memory snapshot.")
+    return True
 
   def run(self) -> list[float]:
     """Runs the training loop for total_steps and returns the losses recorded."""
