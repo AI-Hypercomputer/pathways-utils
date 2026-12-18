@@ -14,6 +14,7 @@
 """Watchdog tests."""
 
 import logging
+import os
 import sys
 import threading
 import time
@@ -40,7 +41,9 @@ class WatchdogTest(parameterized.TestCase):
     with watchdog.watchdog(name=watchdog_name, timeout=1):
       pass
 
-    mock_thread_cls.assert_called_once_with(name=watchdog_name, target=mock.ANY)
+    mock_thread_cls.assert_called_once_with(
+        name=watchdog_name, target=mock.ANY, daemon=True
+    )
 
   def test_watchdog_start_join(self):
     mock_start = self.enter_context(
@@ -179,6 +182,81 @@ class WatchdogTest(parameterized.TestCase):
         " Count: 0",
         output_messages,
     )
+
+  def test_watchdog_repeat_false_aborts_once(self):
+    self.enter_context(
+        mock.patch.object(
+            threading,
+            "enumerate",
+            return_value=[],
+            autospec=True,
+        )
+    )
+    aborted = threading.Event()
+    abort_threads: list[threading.Thread] = []
+
+    def fake_abort():
+      abort_threads.append(threading.current_thread())
+      aborted.set()
+
+    mock_abort = self.enter_context(
+        mock.patch.object(os, "abort", side_effect=fake_abort, autospec=True)
+    )
+
+    with self.assertLogs(watchdog._logger, logging.CRITICAL) as log_output:
+      with watchdog.watchdog(name="test_abort", timeout=0.001, repeat=False):
+        self.assertTrue(aborted.wait(timeout=5))
+        abort_threads[0].join(timeout=5)
+        self.assertFalse(abort_threads[0].is_alive())
+
+    mock_abort.assert_called_once_with()
+    output_messages = [record.getMessage() for record in log_output.records]
+    self.assertEqual(output_messages, ["Timeout from watchdog 'test_abort'"])
+
+  def test_watchdog_repeats_and_increments_count(self):
+    second_dump = threading.Event()
+    calls = 0
+
+    def fake_enumerate():
+      nonlocal calls
+      calls += 1
+      if calls == 2:
+        second_dump.set()
+      return []
+
+    self.enter_context(
+        mock.patch.object(
+            threading,
+            "enumerate",
+            side_effect=fake_enumerate,
+            autospec=True,
+        )
+    )
+
+    with self.assertLogs(watchdog._logger, logging.DEBUG) as log_output:
+      with watchdog.watchdog(name="test_repeat", timeout=0.001):
+        self.assertTrue(second_dump.wait(timeout=5))
+
+    output_messages = [record.getMessage() for record in log_output.records]
+    self.assertIn(
+        "'test_repeat' watchdog thread stack dump every 0.001 seconds."
+        " Count: 0",
+        output_messages,
+    )
+    self.assertIn(
+        "'test_repeat' watchdog thread stack dump every 0.001 seconds."
+        " Count: 1",
+        output_messages,
+    )
+
+  def test_watchdog_invalid_timeout_does_not_log_deregistering(self):
+    with self.assertLogs(watchdog._logger, logging.DEBUG) as log_output:
+      with self.assertRaisesRegex(ValueError, "timeout must be finite"):
+        with watchdog.watchdog(name="bad_timeout", timeout=0):
+          pass
+
+    output_messages = [record.getMessage() for record in log_output.records]
+    self.assertNotIn("Deregistering 'bad_timeout' watchdog", output_messages)
 
 
 if __name__ == "__main__":
